@@ -1,5 +1,7 @@
 /* Screenshot from the main screen. 1-bit comes from screenBits when Color
-   QuickDraw is absent; otherwise the main GDevice pixmap is used. */
+   QuickDraw is absent; otherwise the main GDevice pixmap is used.
+   On a 24-bit Mac the screen base is a slot address. Reads go through
+   SwapMMUMode so the high byte is not ignored. */
 #include "td_shot.h"
 
 #include "nillib/packbits.h"
@@ -97,6 +99,15 @@ static void open_src(Src *s)
     s->depth = depth;
     s->stride = pix->rowBytes & 0x3FFF;
     s->base = (const unsigned char *)pix->baseAddr;
+#if TARGET_CPU_68K
+    /* A stripped pixmap base is low RAM, not the frame buffer. */
+    if (LMGetMMU32Bit() == 0) {
+        unsigned long base = (unsigned long)s->base;
+        unsigned long scr = (unsigned long)LMGetScrnBase();
+        if ((base & 0xFF000000UL) == 0 && (scr & 0xFF000000UL) != 0)
+            s->base = (const unsigned char *)scr;
+    }
+#endif
     s->bounds = pix->bounds;
     s->indexed = depth <= 8;
     s->ct = pix->pmTable;
@@ -171,29 +182,60 @@ static int write_clut(const Src *s, unsigned char *dst, int cap, int *nentry)
     return n * 6;
 }
 
+#if TARGET_CPU_68K
+static void mmu_enter(Byte *prev, int *swapped)
+{
+    *swapped = 0;
+    if (LMGetMMU32Bit() != 0) return;
+    *prev = 1;
+    SwapMMUMode(prev);
+    *swapped = 1;
+}
+
+static void mmu_leave(Byte *prev, int swapped)
+{
+    if (swapped) SwapMMUMode(prev);
+}
+#else
+static void mmu_enter(Byte *prev, int *swapped)
+{
+    (void)prev;
+    *swapped = 0;
+}
+
+static void mmu_leave(Byte *prev, int swapped)
+{
+    (void)prev;
+    (void)swapped;
+}
+#endif
+
 static void extract_row(const Src *s, int gx, int gy, int w, unsigned char *dst, int nbytes)
 {
     int x0 = gx - s->bounds.left;
     int y0 = gy - s->bounds.top;
     const unsigned char *src;
     int x;
+    Byte prev = 0;
+    int swapped = 0;
+    mmu_enter(&prev, &swapped);
     memset(dst, 0, (size_t)nbytes);
-    if (y0 < 0 || x0 < 0 || s->stride <= 0) return;
+    if (y0 < 0 || x0 < 0 || s->stride <= 0) goto out;
     src = s->base + (long)y0 * s->stride;
     if (s->depth == 8 || s->depth == 16 || s->depth == 32) {
         int bpp = s->depth == 32 ? 4 : (s->depth == 16 ? 2 : 1);
         int off = x0 * bpp;
         int n = w * bpp;
-        if (off >= s->stride) return;
+        if (off >= s->stride) goto out;
         if (off + n > s->stride) n = s->stride - off;
         if (n > nbytes) n = nbytes;
         if (n > 0) memcpy(dst, src + off, (size_t)n);
-        return;
+        goto out;
     }
     if (s->depth == 1 && (x0 & 7) == 0) {
         int n = (w + 7) >> 3;
         int off = x0 >> 3;
-        if (off >= s->stride) return;
+        if (off >= s->stride) goto out;
         if (off + n > s->stride) n = s->stride - off;
         if (n > nbytes) n = nbytes;
         if (n > 0) memcpy(dst, src + off, (size_t)n);
@@ -201,7 +243,7 @@ static void extract_row(const Src *s, int gx, int gy, int w, unsigned char *dst,
             unsigned char mask = (unsigned char)(0xFFu << (8 - (w & 7)));
             dst[n - 1] = (unsigned char)(dst[n - 1] & mask);
         }
-        return;
+        goto out;
     }
     for (x = 0; x < w; x++) {
         int sx = x0 + x;
@@ -222,6 +264,8 @@ static void extract_row(const Src *s, int gx, int gy, int w, unsigned char *dst,
             else dst[x >> 1] = (unsigned char)(dst[x >> 1] | (val << 4));
         }
     }
+out:
+    mmu_leave(&prev, swapped);
 }
 
 static void add_key_i(TdReply *rep, const char *key, int v)

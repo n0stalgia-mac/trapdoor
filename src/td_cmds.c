@@ -17,7 +17,16 @@
 #include <Windows.h>
 
 #if TARGET_CPU_68K
-pascal OSErr GetFrontProcess(ProcessSerialNumber *psn) M68K_INLINE(0x3F3C, 0x0039, 0xA88F);
+/*
+ * Selector 0x39 is GetProcessFromLayer. Apple's glue pushes a layer of -1,
+ * meaning the front process, then the selector (Processes.a _GetFrontProcess).
+ * The trap pops that long with the PSN pointer. A bare selector leaves the
+ * layer as the PSN pointer, so the call returns procNotFound and pops four
+ * bytes the caller did not push.
+ * 0x2F3C 0xFFFF 0xFFFF is move.l #-1,-(sp).
+ */
+pascal OSErr GetFrontProcess(ProcessSerialNumber *psn)
+    M68K_INLINE(0x2F3C, 0xFFFF, 0xFFFF, 0x3F3C, 0x0039, 0xA88F);
 #else
 pascal OSErr GetFrontProcess(ProcessSerialNumber *psn);
 #endif
@@ -407,6 +416,17 @@ static int copy_pname(uint8_t *dst, int cap, int n, const unsigned char *ps)
     return append_bytes(dst, cap, n, ps + 1, ps[0]);
 }
 
+static void prep_pinfo(ProcessInfoRec *info, Str255 name, FSSpec *spec)
+{
+    memset(info, 0, sizeof *info);
+    memset(spec, 0, sizeof *spec);
+    info->processInfoLength = sizeof *info;
+    info->processName = name;
+    /* Nil is documented, but System 7.5 still follows this pointer. */
+    info->processAppSpec = spec;
+    name[0] = 0;
+}
+
 static void cmd_apps(TdReply *rep)
 {
     ProcessSerialNumber psn;
@@ -422,11 +442,9 @@ static void cmd_apps(TdReply *rep)
     while (guard++ < 64 && GetNextProcess(&psn) == noErr) {
         ProcessInfoRec info;
         Str255 name;
+        FSSpec spec;
         Boolean same = 0;
-        memset(&info, 0, sizeof info);
-        info.processInfoLength = sizeof info;
-        info.processName = name;
-        name[0] = 0;
+        prep_pinfo(&info, name, &spec);
         if (GetProcessInformation(&psn, &info) != noErr) continue;
         if (have_front) SameProcess(&psn, &front, &same);
         if (n + (int)name[0] + 4 >= kListCap) break;
@@ -448,6 +466,7 @@ static void cmd_front(TdReply *rep)
     ProcessSerialNumber psn;
     ProcessInfoRec info;
     Str255 name;
+    FSSpec spec;
     OSErr err;
     int n = 0;
     err = GetFrontProcess(&psn);
@@ -455,10 +474,7 @@ static void cmd_front(TdReply *rep)
         reply_os(rep, err, "front");
         return;
     }
-    memset(&info, 0, sizeof info);
-    info.processInfoLength = sizeof info;
-    info.processName = name;
-    name[0] = 0;
+    prep_pinfo(&info, name, &spec);
     err = GetProcessInformation(&psn, &info);
     if (err != noErr) {
         reply_os(rep, err, "front");

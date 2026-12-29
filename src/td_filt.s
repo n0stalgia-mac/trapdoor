@@ -1,13 +1,19 @@
 | jGNEFilter body. Position-independent 68k.
 | The block immediately before this code is TdInj (268 bytes):
 | old filter, busy, count, head, tail, then 16 EventRecords.
+| Bytes 2..5 of this code are Trapdoor's A5, patched at install.
 | Entered with A1 = event and D0 = the GetNextEvent result word.
 | The same word sits at 4(A7).
+| No toolbox traps: Process Manager calls from inside GetNextEvent
+| blow the front application's stack.
 
         .text
         .globl td_gne_filter
 td_gne_filter:
 0:
+        .byte 0x60,0x06
+        .byte 0,0,0,0
+        .byte 0,0
         move.l  %a0,-(%sp)
         movem.l %d0-%d2/%a1-%a3,-(%sp)
         lea     0b(%pc),%a0
@@ -35,35 +41,14 @@ after_old:
         beq     clear_busy
         tst.w   (%a2)
         bne     clear_busy
-        | Toolbox _OSDispatch returns OSErr in a caller-allocated word and
-        | pops every argument. Layout: result(2) cur(8) front(8) bool(2).
-        | SameProcess arguments are pushed left to right, result pointer last.
-        suba.w  #20,%sp
-        pea     2(%sp)
-        move.w  #0x0037,-(%sp)
-        .short  0xA88F
-        tst.w   (%sp)
-        bne     pop_psn
-        pea     10(%sp)
-        move.w  #0x0039,-(%sp)
-        .short  0xA88F
-        tst.w   (%sp)
-        bne     pop_psn
-        pea     2(%sp)
-        pea     14(%sp)
-        pea     26(%sp)
-        move.w  #0x003D,-(%sp)
-        .short  0xA88F
-        move.b  18(%sp),%d1
-        or.b    19(%sp),%d1
-        tst.w   (%sp)
-pop_psn:
-        adda.w  #20,%sp
-        bne     clear_busy
-        tst.b   %d1
+        | Deliver only while another app is inside GetNextEvent.
+        | After Trapdoor's WaitNextEvent, that app is the front one.
+        | CurrentA5 is absolute 0x904. Our A5 is the long at code+2.
+        lea     0b(%pc),%a3
+        move.l  2(%a3),%d1
+        move.l  0x904.w,%d2
+        cmp.l   %d1,%d2
         beq     clear_busy
-        lea     0b(%pc),%a0
-        suba.l  #268,%a0
         move.w  8(%a0),%d1
         move.w  %d1,%d2
         lsl.w   #4,%d2

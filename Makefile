@@ -20,14 +20,14 @@ tests/test_host: tests/test_host.c src/td_session.c src/td_keys.c src/td_session
 		$(NILLIB)/src/td1/td1.c $(NILLIB)/src/packbits/packbits.c
 
 68k:
-	cmake -S . -B build-68k -DCMAKE_TOOLCHAIN_FILE=$(RETRO68)/m68k-apple-macos/cmake/retro68.toolchain.cmake
+	cmake -S . -B build-68k -DNILLIB="$(NILLIB)" -DCMAKE_TOOLCHAIN_FILE=$(RETRO68)/m68k-apple-macos/cmake/retro68.toolchain.cmake
 	cmake --build build-68k
 	mkdir -p dist
 	cp build-68k/Trapdoor.bin dist/Trapdoor-68k.bin
 	cp build-68k/Trapdoor.dsk dist/Trapdoor-68k.dsk
 
 ppc:
-	cmake -S . -B build-ppc -DCMAKE_TOOLCHAIN_FILE=$(RETRO68)/powerpc-apple-macos/cmake/retroppc.toolchain.cmake
+	cmake -S . -B build-ppc -DNILLIB="$(NILLIB)" -DCMAKE_TOOLCHAIN_FILE=$(RETRO68)/powerpc-apple-macos/cmake/retroppc.toolchain.cmake
 	cmake --build build-ppc
 	mkdir -p dist
 	cp build-ppc/Trapdoor.bin dist/Trapdoor-PPC.bin

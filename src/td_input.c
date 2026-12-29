@@ -116,6 +116,8 @@ int td_input_install(void)
         return -1;
     }
     BlockMove(td_gne_code, g_block + TD_INJ_BYTES, (Size)td_gne_code_len);
+    /* Filter injects only when CurrentA5 is not this value. */
+    wrlong(g_block + TD_INJ_BYTES + TD_FILT_A5_OFF, rdlong(at(0x0904)));
     old = rdlong(at(TD_JGNE));
     wrlong(g_block + OFF_OLD, old);
     code = (unsigned long)(uintptr_t)(g_block + TD_INJ_BYTES);
