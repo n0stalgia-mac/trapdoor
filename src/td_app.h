@@ -1,0 +1,20 @@
+/* App shell state shared with the command dispatcher. */
+#ifndef TRAPDOOR_TD_APP_H
+#define TRAPDOOR_TD_APP_H
+
+#include "nillib/mtcplisten.h"
+
+typedef struct TdApp {
+    NlMtcpSrv *srv;
+    int reverse;
+    char rev_host[64];
+    int rev_port;
+    int listen_port;
+    char token[64];
+    int in_back;
+} TdApp;
+
+/* Multiline status, CR-separated. Same text the window draws. */
+void td_app_format_status(char *dst, int cap);
+
+#endif

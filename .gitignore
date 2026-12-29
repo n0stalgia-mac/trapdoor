@@ -1,0 +1,10 @@
+build-68k/
+build-ppc/
+tests/test_host
+*.o
+.DS_Store
+grok-m1.log
+grok-m1.done
+grok-m1b.log
+run-m1.sh
+run-m1b.sh

@@ -1,0 +1,25 @@
+cmake_minimum_required(VERSION 3.10)
+project(Trapdoor C)
+
+set(NILLIB "/Users/tycho/work/nillib" CACHE PATH "nilLib sources")
+
+add_application(Trapdoor
+    src/td_app.c
+    src/td_session.c
+    src/td_keys.c
+    src/td_cmds.c
+    src/td_input.c
+    src/td_shot.c
+    src/Trapdoor.r
+    ${NILLIB}/src/td1/td1.c
+    ${NILLIB}/src/packbits/packbits.c
+    ${NILLIB}/src/mactcp/mtcplisten.c
+    TYPE "APPL"
+    CREATOR "TrDr"
+)
+
+target_include_directories(Trapdoor PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${NILLIB}/include
+)
+target_compile_options(Trapdoor PRIVATE -O2 -Wall)
