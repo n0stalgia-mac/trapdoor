@@ -5,6 +5,8 @@
 #include "td_input.h"
 #include "td_session.h"
 #include "td_shot.h"
+#include "nillib/nl_crsr.h"
+#include "nillib/nl_front.h"
 
 #include <string.h>
 
@@ -209,6 +211,8 @@ static void refresh_window(void)
 static void quit_app(void)
 {
     g_quit = 1;
+    nl_front_cancel();
+    nl_crsr_cancel();
     td_input_shutdown();
     if (g_app.srv) nl_mtcp_srv_shutdown(g_app.srv);
     g_app.srv = NULL;
@@ -314,6 +318,16 @@ static void service(void)
         memmove(g_in, g_in + used, (size_t)(g_in_len - used));
         g_in_len -= used;
     }
+}
+
+void td_app_yield(void)
+{
+    EventRecord ev;
+    td_input_pump();
+    if (g_app.srv) nl_mtcp_srv_poll(g_app.srv);
+    WaitNextEvent(everyEvent, &ev, 1, NULL);
+    handle_event(&ev);
+    td_input_pump();
 }
 
 static void make_menus(void)

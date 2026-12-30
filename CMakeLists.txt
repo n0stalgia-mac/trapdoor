@@ -14,6 +14,9 @@ add_application(Trapdoor
     ${NILLIB}/src/td1/td1.c
     ${NILLIB}/src/packbits/packbits.c
     ${NILLIB}/src/mactcp/mtcplisten.c
+    ${NILLIB}/src/mac/nl_tm.c
+    ${NILLIB}/src/mac/nl_front.c
+    ${NILLIB}/src/mac/nl_crsr.c
     TYPE "APPL"
     CREATOR "TrDr"
 )
@@ -21,5 +24,6 @@ add_application(Trapdoor
 target_include_directories(Trapdoor PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${NILLIB}/include
+    ${NILLIB}/src/mac
 )
 target_compile_options(Trapdoor PRIVATE -O2 -Wall)

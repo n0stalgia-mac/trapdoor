@@ -14,11 +14,26 @@ int td_input_ready(void);
 int td_input_pending(void);
 int td_input_space(void);
 
+/* Destination for one queued event. The filter reads this; it does not
+   decide. 0 is another application, 1 is Trapdoor, 2 is whichever process
+   is inside GetNextEvent (a cursor move). 3 is the front process, which is
+   where a click or a key goes: the front application receives it, and the
+   Process Manager switches if the point is in another application's window. */
+enum { TD_TO_OTHER = 0, TD_TO_SELF = 1, TD_TO_ANY = 2, TD_TO_FRONT = 3 };
+
 /* 0 on success, -1 if the pending buffer is full or input is not installed.
    v, h are global QuickDraw coordinates. */
-int td_input_post(int what, long message, long when, int v, int h, int mods);
+int td_input_post(int what, long message, long when, int v, int h, int mods, int dest);
 
-/* Move pending events into the filter ring. Call from the app loop. */
+/* Move pending events into the filter ring and refresh which process is
+   front. Call from the app loop. An event still queued after about two
+   seconds is dropped. */
 void td_input_pump(void);
+
+/* Events dropped because they were not delivered in time. */
+unsigned long td_input_drops(void);
+
+/* Drop the ring and the pending buffer. The drop count includes them. */
+void td_input_drop_all(void);
 
 #endif

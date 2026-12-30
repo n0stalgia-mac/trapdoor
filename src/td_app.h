@@ -17,4 +17,7 @@ typedef struct TdApp {
 /* Multiline status, CR-separated. Same text the window draws. */
 void td_app_format_status(char *dst, int cap);
 
+/* One event-loop turn. Pumps input and MacTCP. Does not read a command. */
+void td_app_yield(void);
+
 #endif

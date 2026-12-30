@@ -47,11 +47,15 @@ Headers are at most 1 KB, not counting a `LEN` body.
 
 ## Commands
 
-`ping`, `caps`, `about`, `status`, `ls`, `vols`, `launch`, `apps`, `front`, `windows`, `click`, `move`, `key`, `type`, `screenshot`, `bye`.
+`ping`, `caps`, `about`, `status`, `ls`, `vols`, `launch`, `apps`, `front`, `windows`, `front_window`, `click`, `move`, `key`, `type`, `screenshot`, `bye`.
 
 `launch` uses `LaunchApplication` and needs a file path (`"HD:Text:SimpleText"`). `click x y` takes an optional repeat count. `key` takes a name (`return`, `left`, `a`, `shift`). `type` takes quoted text. `screenshot` with no arguments grabs the whole screen. `screenshot x y w h` grabs that rectangle. A `FMT raw` key asks for unpacked rows; the default is PackBits, one packet stream per row. The body starts with the colour table (`CLUT` entries of three big-endian 16-bit channels) and then the pixels. 1-bit index 0 is white when the screen has no table. `bye` closes this connection. In reverse mode the agent dials again.
 
-`windows` lists visible windows of this process only. System 7 keeps a separate window list per process.
+`windows` lists visible windows. Each body line is the owning application, a tab, the window title, a tab, and the global structure bounds `left top right bottom`. Those bounds include the title bar. An empty title is `?`. A tab or a line break inside a name is written as a space. Keys are `COUNT`, `SCOPE`, and `FRONT`. `SCOPE` is `all` when every running application was sampled, and `front` when only the front application could be read. `PARTIAL 1` means a process was skipped. `TRUNC 1` means the list stopped at 32 windows. On System 6 the single application's windows are `SCOPE all`.
+
+`front_window` names the front process in the text line. Keys are `APP`, `TITLE`, `LEFT`, `TOP`, `RIGHT`, and `BOTTOM` for that process's front visible window. If it has none, the keys are `APP` and `NONE 1`.
+
+`front` and `apps` read the front process again after a click or a key. If the switch has not happened yet, they wait until it has, or until the input queue has been empty for a short time, and they stop within about a second and a half.
 
 ## Transports
 
@@ -76,9 +80,11 @@ MacTCP calls are asynchronous and polled from the event loop. No completion rout
 
 The status window shows MacTCP, mode, connection state, peer, local address, and the last command. `status` returns the same text. The app uses `WaitNextEvent`, accepts suspend and resume, and keeps serving in the background, which is what happens when it is launched from Startup Items and the Finder comes forward.
 
-Mouse and key commands are posted into a small queue and delivered by a `jGNEFilter` in the system heap. The filter copies one queued event over a null event when `CurrentA5` is not Trapdoor's. With Trapdoor in the background, the process inside `GetNextEvent` is the front application, so the click or key reaches that application. Clicks are not delivered while Trapdoor itself is front. The filter does not call the Process Manager. It is 68000 code. On a System 7.5 PowerPC it runs through the 68k emulator, which is how `GetNextEvent` is entered on that system. It is not a PowerPC universal procedure pointer.
+When Gestalt says the Cursor Device Manager is present, `click` and `move` use it (`CrsrDevMoveTo`, `CrsrDevButtonDown`, `CrsrDevButtonUp`). The button comes up from a Time Manager task, so the click is a real device event. A click on another application's window reaches that application while Trapdoor is front. A click on Trapdoor's own window still reaches Trapdoor. The manager is not on System 6. If Gestalt says it is present but no device can be opened, `click` and `move` fall back to the filter below. An error from the manager after the device is open is returned as that error.
 
-Cursor position is written to `MouseTemp`, `RawMouse`, `Mouse`, `CrsrNew`, and `CrsrCouple`. The mouse button low-memory byte is left up so a click is not treated as a drag. Keys update the keymap when the event is delivered.
+Systems without the manager keep a `jGNEFilter` in the system heap. A click or a key is copied over a null event when the process inside `GetNextEvent` is the front process. The filter decides that from a visible hilited window, or from the front process name, or from Trapdoor's `A5` when Trapdoor is front. The Process Manager then brings forward the application that owns the window under the point. A cursor move is copied for whichever process is inside `GetNextEvent`. An event still queued after about two seconds is dropped, and the reply is `1007` with text `dropped`. The filter does not call the Process Manager. It is 68000 code. On a System 7.5 PowerPC it runs through the 68k emulator, which is how `GetNextEvent` is entered on that system. It is not a PowerPC universal procedure pointer.
+
+On the filter path, cursor position is written to `MouseTemp`, `RawMouse`, `Mouse`, `CrsrNew`, and `CrsrCouple`. The mouse button low-memory byte is left up so a click is not treated as a drag. Keys update the keymap when the event is delivered.
 
 ## Host client
 
@@ -136,14 +142,14 @@ python3 host/trapdoor_client.py --listen 7177 status
 
 Reverse mode is the default: `'STR#'` 128 string 3 is `10.0.0.1` and string 4 is `7177`. To point reverse at another host, change string 3 in `src/Trapdoor.r` and rebuild. To switch to listen mode, set string 3 to `""` and rebuild. The app then passive-opens string 2 (default `7177`). The host connects with `--connect <guest>:7177`. Listen mode has not been verified on a real network.
 
-An earlier 68k build was exercised on Snow's Mac IIx (640x480, 1-bit, 8 MB): HELLO, status, ping, ls, vols, and launching SimpleText. Use the `0x7F` folder byte shown above. The click, screenshot, and `front`/`apps` changes in this tree have not been run in the emulator.
+An earlier 68k build was exercised on Snow's Mac IIx (640x480, 1-bit, 8 MB): HELLO, status, ping, ls, vols, and launching SimpleText. Use the `0x7F` folder byte shown above. The Sprout round-1 changes were run in Snow on a Mac IIx with System 7.5.5 (r1f, 30 Dec 2026): `front_window` works, `windows` lists other applications, a click on the desktop while Trapdoor is front brings the Finder forward, a click on the Trapdoor window brings Trapdoor forward, and `type` reaches SimpleText while it is front (r1g). `front` can still name the previous application right after a click, and `windows` can still credit one application with another application window.
 
 ## Limits
 
 - A full 16-bit or 32-bit screen can exceed the 400000-byte capture buffer and returns 1006. Pass a smaller rectangle.
-- `windows` does not see other applications' windows.
+- Sampling another application's windows waits until that application is the current one, copies the window list from a Time Manager task, and gives up after a bounded wait. `SCOPE front` means only the front application was read. A sample is kept only when every window record is in the current application heap or the system heap, so a half-switched process is not labeled with another application's windows. Menus are not listed.
 - On a 24-bit machine, screenshot calls `SwapMMUMode` around the pixel copy so a slot-space frame buffer is readable. Addresses are not stripped to 24 bits.
-- A click is delivered only while some other application is inside `GetNextEvent`. It is not delivered when Trapdoor is the front process.
+- Without the Cursor Device Manager, a click or a key is delivered to the front process inside `GetNextEvent`. The Process Manager brings forward the application that owns the window under the point. An event still queued after about two seconds is dropped (`1007`, text `dropped`, key `DROPPED`). There is no drag gesture.
 - The `jGNEFilter` block is left in the system heap on quit (a few hundred bytes until restart).
 - If a future PowerPC system calls `jGNEFilter` with native code, this 68000 filter will not run. System 7.5 does not do that.
 - M2, the INIT form, is not built.
@@ -151,4 +157,4 @@ An earlier 68k build was exercised on Snow's Mac IIx (640x480, 1-bit, 8 MB): HEL
 
 ## Credits
 
-Trapdoor uses [Retro68](https://github.com/autc04/Retro68) and nilLib's TD1, PackBits, and MacTCP modules. MacTCP structure layouts follow Apple's public interfaces.
+Trapdoor uses [Retro68](https://github.com/autc04/Retro68) and nilLib's TD1, PackBits, and MacTCP modules. The front-window sample and the Cursor Device clicks are adapted from Sprout. See `THIRD-PARTY`. MacTCP structure layouts follow Apple's public interfaces.

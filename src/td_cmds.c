@@ -5,16 +5,18 @@
 #include "td_input.h"
 #include "td_keys.h"
 #include "td_shot.h"
+#include "nillib/nl_crsr.h"
+#include "nillib/nl_front.h"
 
 #include <string.h>
 
 #include <Events.h>
 #include <Files.h>
+#include <LowMem.h>
 #include <Memory.h>
 #include <OSUtils.h>
 #include <Processes.h>
 #include <Quickdraw.h>
-#include <Windows.h>
 
 #if TARGET_CPU_68K
 /*
@@ -34,6 +36,11 @@ pascal OSErr GetFrontProcess(ProcessSerialNumber *psn);
 enum { kRoot = 2, kCompMax = 48, kListCap = 16384, kTypeMax = 100 };
 
 static uint8_t g_body[kListCap];
+static NlFrontList g_wins;
+static int g_dirty;
+static int g_have_before;
+static ProcessSerialNumber g_before;
+static unsigned long g_told;
 
 typedef struct Comp {
     unsigned char len;
@@ -427,6 +434,135 @@ static void prep_pinfo(ProcessInfoRec *info, Str255 name, FSSpec *spec)
     name[0] = 0;
 }
 
+static void yield_cb(void *ctx)
+{
+    (void)ctx;
+    td_app_yield();
+}
+
+static void note_input(void)
+{
+    g_dirty = 1;
+    g_have_before = 0;
+    if (nl_process_mgr() && GetFrontProcess(&g_before) == noErr)
+        g_have_before = 1;
+}
+
+static int psn_eq(const ProcessSerialNumber *a, const ProcessSerialNumber *b)
+{
+    return a->highLongOfPSN == b->highLongOfPSN &&
+           a->lowLongOfPSN == b->lowLongOfPSN;
+}
+
+/* After a click or key, the front process can change a few ticks later.
+   Wait until it does, or until the input queue has been empty for a short
+   while. Hard stop at 90 ticks and 120 turns. */
+static OSErr read_front(ProcessSerialNumber *psn)
+{
+    unsigned long start;
+    unsigned long stable = 0;
+    int spins = 0;
+    int empty = 0;
+    OSErr err = procNotFound;
+    if (!g_dirty) return GetFrontProcess(psn);
+    td_app_yield();
+    start = TickCount();
+    while (spins++ < 120) {
+        ProcessSerialNumber now;
+        unsigned long t = TickCount();
+        err = GetFrontProcess(&now);
+        if (err == noErr) {
+            *psn = now;
+            if (g_have_before && !psn_eq(&now, &g_before)) {
+                g_dirty = 0;
+                return noErr;
+            }
+        }
+        if (td_input_pending() == 0) {
+            if (!empty) {
+                empty = 1;
+                stable = t;
+            } else if ((long)(t - stable) >= 24) {
+                g_dirty = 0;
+                return err;
+            }
+        } else {
+            empty = 0;
+        }
+        if ((long)(t - start) >= 90) {
+            g_dirty = 0;
+            return err;
+        }
+        td_app_yield();
+    }
+    g_dirty = 0;
+    return err;
+}
+
+static void cur_ap_name(unsigned char *dst)
+{
+    const unsigned char *cur = LMGetCurApName();
+    int n = cur[0];
+    int i;
+    if (n > 31) n = 31;
+    dst[0] = (unsigned char)n;
+    for (i = 0; i < n; i++) dst[1 + i] = cur[1 + i];
+}
+
+/* td_reply_ok and td_reply_err clear keys, so call this after them. */
+static void report_drops(TdReply *rep)
+{
+    unsigned long d = td_input_drops();
+    unsigned long n;
+    char b[16];
+    if (d <= g_told) return;
+    n = d - g_told;
+    g_told = d;
+    if (n > 32767UL) n = 32767UL;
+    td_fmt_i((int)n, b, (int)sizeof b);
+    td_reply_key(rep, "DROPPED", b);
+}
+
+/* Yield until the queue is empty, or until about two seconds have passed.
+   A drop while waiting is a failed delivery, not a success. */
+static int wait_posted(TdReply *rep)
+{
+    unsigned long mark = td_input_drops();
+    unsigned long start = TickCount();
+    int spins = 0;
+    while (spins++ < 180) {
+        if (td_input_pending() == 0 && td_input_drops() == mark) return 0;
+        if ((long)(TickCount() - start) >= 120) break;
+        td_app_yield();
+        if (td_input_drops() != mark) {
+            td_reply_err(rep, TD1_ERR_TIMEOUT, "dropped");
+            report_drops(rep);
+            return -1;
+        }
+        if (td_input_pending() == 0) return 0;
+    }
+    if (td_input_pending() > 0) td_input_drop_all();
+    td_reply_err(rep, TD1_ERR_TIMEOUT, "dropped");
+    report_drops(rep);
+    return -1;
+}
+
+static int append_field(uint8_t *dst, int cap, int n, const char *s)
+{
+    int any = 0;
+    if (!s || !s[0]) return append_str(dst, cap, n, "?");
+    while (*s) {
+        char c = *s++;
+        if (c == '\t' || c == '\r' || c == '\n') c = ' ';
+        if (n < 0 || n + 1 >= cap) return -1;
+        dst[n++] = (uint8_t)c;
+        any = 1;
+    }
+    if (n >= 0 && n < cap) dst[n] = 0;
+    if (!any) return append_str(dst, cap, n, "?");
+    return n;
+}
+
 static void cmd_apps(TdReply *rep)
 {
     ProcessSerialNumber psn;
@@ -435,10 +571,25 @@ static void cmd_apps(TdReply *rep)
     int count = 0;
     int guard = 0;
     char num[16];
-    int have_front;
+    int have_front = 0;
+    OSErr err;
+    if (!nl_process_mgr()) {
+        unsigned char name[32];
+        cur_ap_name(name);
+        n = append_str(g_body, kListCap, 0, "* ");
+        n = copy_pname(g_body, kListCap, n, name);
+        n = append_str(g_body, kListCap, n, "\r");
+        if (n < 0) n = 0;
+        td_reply_ok(rep, "apps");
+        td_reply_key(rep, "COUNT", "1");
+        rep->body = g_body;
+        rep->body_len = n;
+        return;
+    }
+    err = read_front(&front);
+    have_front = err == noErr;
     psn.highLongOfPSN = 0;
     psn.lowLongOfPSN = kNoProcess;
-    have_front = GetFrontProcess(&front) == noErr;
     while (guard++ < 64 && GetNextProcess(&psn) == noErr) {
         ProcessInfoRec info;
         Str255 name;
@@ -469,7 +620,18 @@ static void cmd_front(TdReply *rep)
     FSSpec spec;
     OSErr err;
     int n = 0;
-    err = GetFrontProcess(&psn);
+    if (!nl_process_mgr()) {
+        unsigned char cur[32];
+        cur_ap_name(cur);
+        n = copy_pname(g_body, kListCap, 0, cur);
+        if (n < 0) n = 0;
+        td_reply_ok(rep, "front");
+        td_copy(rep->text, TD1_TEXT_LEN, (char *)g_body);
+        rep->body = g_body;
+        rep->body_len = n;
+        return;
+    }
+    err = read_front(&psn);
     if (err != noErr) {
         reply_os(rep, err, "front");
         return;
@@ -488,67 +650,93 @@ static void cmd_front(TdReply *rep)
     rep->body_len = n;
 }
 
+static void fill_window_keys(TdReply *rep)
+{
+    char num[16];
+    td_fmt_i(g_wins.count, num, (int)sizeof num);
+    td_reply_key(rep, "COUNT", num);
+    td_reply_key(rep, "SCOPE", g_wins.scope == NL_FRONT_ALL ? "all" : "front");
+    td_reply_key(rep, "FRONT", g_wins.front_app);
+    if (g_wins.partial) td_reply_key(rep, "PARTIAL", "1");
+    if (g_wins.trunc) td_reply_key(rep, "TRUNC", "1");
+}
+
 static void cmd_windows(TdReply *rep)
 {
-    WindowPeek w;
-    GrafPtr save;
+    ProcessSerialNumber ignored;
+    int i;
     int n = 0;
-    int count = 0;
-    int guard = 0;
-    char num[16];
-    GetPort(&save);
-    w = LMGetWindowList();
-    while (w && guard++ < 64) {
-        if (w->visible) {
-            Rect r;
-            Point tl;
-            Point br;
-            unsigned char title[256];
-            char line[80];
-            title[0] = 0;
-            if (w->titleHandle && *w->titleHandle) {
-                unsigned char *ps;
-                HLock((Handle)w->titleHandle);
-                ps = *w->titleHandle;
-                if (ps[0] < 255) memcpy(title, ps, (size_t)ps[0] + 1);
-                HUnlock((Handle)w->titleHandle);
-            }
-            SetPort((GrafPtr)w);
-            r = w->port.portRect;
-            tl.v = r.top;
-            tl.h = r.left;
-            br.v = r.bottom;
-            br.h = r.right;
-            LocalToGlobal(&tl);
-            LocalToGlobal(&br);
-            if (n < 0 || n + (int)title[0] + 48 >= kListCap) break;
-            if (title[0]) n = copy_pname(g_body, kListCap, n, title);
-            else n = append_str(g_body, kListCap, n, "?");
-            n = append_str(g_body, kListCap, n, " ");
-            td_fmt_i(tl.h, line, (int)sizeof line);
-            n = append_str(g_body, kListCap, n, line);
-            n = append_str(g_body, kListCap, n, " ");
-            td_fmt_i(tl.v, line, (int)sizeof line);
-            n = append_str(g_body, kListCap, n, line);
-            n = append_str(g_body, kListCap, n, " ");
-            td_fmt_i(br.h, line, (int)sizeof line);
-            n = append_str(g_body, kListCap, n, line);
-            n = append_str(g_body, kListCap, n, " ");
-            td_fmt_i(br.v, line, (int)sizeof line);
-            n = append_str(g_body, kListCap, n, line);
-            n = append_str(g_body, kListCap, n, "\r");
-            count++;
-        }
-        w = w->nextWindow;
+    char line[16];
+    if (nl_process_mgr()) (void)read_front(&ignored);
+    if (nl_front_windows(&g_wins, yield_cb, NULL) != 0) {
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "windows");
+        return;
     }
-    SetPort(save);
+    for (i = 0; i < g_wins.count; i++) {
+        NlFrontWin *w = &g_wins.win[i];
+        n = append_field(g_body, kListCap, n, w->app);
+        n = append_str(g_body, kListCap, n, "\t");
+        n = append_field(g_body, kListCap, n, w->title);
+        n = append_str(g_body, kListCap, n, "\t");
+        td_fmt_i(w->left, line, (int)sizeof line);
+        n = append_str(g_body, kListCap, n, line);
+        n = append_str(g_body, kListCap, n, " ");
+        td_fmt_i(w->top, line, (int)sizeof line);
+        n = append_str(g_body, kListCap, n, line);
+        n = append_str(g_body, kListCap, n, " ");
+        td_fmt_i(w->right, line, (int)sizeof line);
+        n = append_str(g_body, kListCap, n, line);
+        n = append_str(g_body, kListCap, n, " ");
+        td_fmt_i(w->bottom, line, (int)sizeof line);
+        n = append_str(g_body, kListCap, n, line);
+        n = append_str(g_body, kListCap, n, "\r");
+        if (n < 0) break;
+    }
     if (n < 0) n = 0;
     g_body[n] = 0;
     td_reply_ok(rep, "windows");
-    td_fmt_i(count, num, (int)sizeof num);
-    td_reply_key(rep, "COUNT", num);
+    fill_window_keys(rep);
     rep->body = g_body;
     rep->body_len = n;
+}
+
+static void cmd_front_window(TdReply *rep)
+{
+    ProcessSerialNumber ignored;
+    char num[16];
+    NlFrontWin *w;
+    if (nl_process_mgr()) (void)read_front(&ignored);
+    if (nl_front_windows(&g_wins, yield_cb, NULL) != 0) {
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "front_window");
+        return;
+    }
+    td_reply_ok(rep, g_wins.front_app);
+    td_reply_key(rep, "APP", g_wins.front_app);
+    if (g_wins.front_window < 0 || g_wins.front_window >= g_wins.count) {
+        td_reply_key(rep, "NONE", "1");
+        return;
+    }
+    w = &g_wins.win[g_wins.front_window];
+    {
+        char title[128];
+        int ti = 0;
+        const char *s = w->title[0] ? w->title : "?";
+        while (*s && ti + 1 < (int)sizeof title) {
+            char c = *s++;
+            if (c == '\t' || c == '\r' || c == '\n') c = ' ';
+            title[ti++] = c;
+        }
+        title[ti] = 0;
+        td_reply_key(rep, "TITLE", title);
+    }
+    td_fmt_i(w->left, num, (int)sizeof num);
+    td_reply_key(rep, "LEFT", num);
+    td_fmt_i(w->top, num, (int)sizeof num);
+    td_reply_key(rep, "TOP", num);
+    td_fmt_i(w->right, num, (int)sizeof num);
+    td_reply_key(rep, "RIGHT", num);
+    td_fmt_i(w->bottom, num, (int)sizeof num);
+    td_reply_key(rep, "BOTTOM", num);
 }
 
 static int need_input(TdReply *rep, int slots)
@@ -557,6 +745,7 @@ static int need_input(TdReply *rep, int slots)
         td_reply_err(rep, TD1_ERR_UNAVAIL, "no input");
         return -1;
     }
+    td_input_pump();
     if (td_input_pending() > 0) {
         td_reply_err(rep, TD1_ERR_BUSY, "busy");
         return -1;
@@ -594,13 +783,37 @@ static void cmd_click(const Td1View *req, TdReply *rep)
         td_reply_err(rep, TD1_ERR_SYNTAX, "click");
         return;
     }
+    td_input_pump();
+    if (td_input_pending() > 0) {
+        td_reply_err(rep, TD1_ERR_BUSY, "busy");
+        return;
+    }
+    if (nl_crsr_present()) {
+        int err;
+        note_input();
+        err = nl_crsr_click(x, y, n, yield_cb, NULL);
+        if (err == 0) {
+            td_reply_ok(rep, "click");
+            report_drops(rep);
+            return;
+        }
+        if (err != -1) {
+            reply_os(rep, err, "click");
+            report_drops(rep);
+            return;
+        }
+        g_dirty = 0;
+    }
     if (need_input(rep, n * 2)) return;
+    note_input();
     when = (long)TickCount();
     for (i = 0; i < n; i++) {
-        td_input_post(mouseDown, 0, when, y, x, 0);
-        td_input_post(mouseUp, 0, when, y, x, TD_MOD_BTN);
+        td_input_post(mouseDown, 0, when, y, x, 0, TD_TO_FRONT);
+        td_input_post(mouseUp, 0, when, y, x, TD_MOD_BTN, TD_TO_FRONT);
     }
+    if (wait_posted(rep)) return;
     td_reply_ok(rep, "click");
+    report_drops(rep);
 }
 
 static void cmd_move(const Td1View *req, TdReply *rep)
@@ -610,9 +823,29 @@ static void cmd_move(const Td1View *req, TdReply *rep)
         td_reply_err(rep, TD1_ERR_SYNTAX, "move");
         return;
     }
+    td_input_pump();
+    if (td_input_pending() > 0) {
+        td_reply_err(rep, TD1_ERR_BUSY, "busy");
+        return;
+    }
+    if (nl_crsr_present()) {
+        int err = nl_crsr_move(x, y);
+        if (err == 0) {
+            td_reply_ok(rep, "move");
+            report_drops(rep);
+            return;
+        }
+        if (err != -1) {
+            reply_os(rep, err, "move");
+            report_drops(rep);
+            return;
+        }
+    }
     if (need_input(rep, 1)) return;
-    td_input_post(TD_EV_MOVE, 0, (long)TickCount(), y, x, TD_MOD_BTN);
+    td_input_post(TD_EV_MOVE, 0, (long)TickCount(), y, x, TD_MOD_BTN, TD_TO_ANY);
+    if (wait_posted(rep)) return;
     td_reply_ok(rep, "move");
+    report_drops(rep);
 }
 
 static void cmd_key(const Td1View *req, TdReply *rep)
@@ -627,11 +860,14 @@ static void cmd_key(const Td1View *req, TdReply *rep)
         return;
     }
     if (need_input(rep, 2)) return;
+    note_input();
     msg = key_message(code, ch);
     when = (long)TickCount();
-    td_input_post(keyDown, msg, when, 0, 0, mods);
-    td_input_post(keyUp, msg, when, 0, 0, mods);
+    td_input_post(keyDown, msg, when, 0, 0, mods, TD_TO_FRONT);
+    td_input_post(keyUp, msg, when, 0, 0, mods, TD_TO_FRONT);
+    if (wait_posted(rep)) return;
     td_reply_ok(rep, "key");
+    report_drops(rep);
 }
 
 static void cmd_type(const Td1View *req, TdReply *rep)
@@ -660,13 +896,16 @@ static void cmd_type(const Td1View *req, TdReply *rep)
         }
     }
     if (need_input(rep, n * 2)) return;
+    note_input();
     when = (long)TickCount();
     for (i = 0; i < n; i++) {
         long msg = key_message(code[i], ch[i]);
-        td_input_post(keyDown, msg, when, 0, 0, mods[i]);
-        td_input_post(keyUp, msg, when, 0, 0, mods[i]);
+        td_input_post(keyDown, msg, when, 0, 0, mods[i], TD_TO_FRONT);
+        td_input_post(keyUp, msg, when, 0, 0, mods[i], TD_TO_FRONT);
     }
+    if (wait_posted(rep)) return;
     td_reply_ok(rep, "type");
+    report_drops(rep);
 }
 
 static void one_line(char *dst, int cap, const char *src)
@@ -794,6 +1033,7 @@ int td_dispatch(void *ctx, const Td1View *req, TdReply *rep)
     } else if (td_eq(req->cmd, "apps")) cmd_apps(rep);
     else if (td_eq(req->cmd, "front")) cmd_front(rep);
     else if (td_eq(req->cmd, "windows")) cmd_windows(rep);
+    else if (td_eq(req->cmd, "front_window")) cmd_front_window(rep);
     else if (td_eq(req->cmd, "click")) cmd_click(req, rep);
     else if (td_eq(req->cmd, "move")) cmd_move(req, rep);
     else if (td_eq(req->cmd, "key")) cmd_key(req, rep);
