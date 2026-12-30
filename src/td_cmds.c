@@ -7,6 +7,7 @@
 #include "td_shot.h"
 #include "nillib/nl_ae.h"
 #include "nillib/nl_crsr.h"
+#include "nillib/nl_osa.h"
 #include "nillib/nl_front.h"
 #include "nillib/nl_scrap.h"
 #include "nillib/nl_ui.h"
@@ -2451,6 +2452,101 @@ static void cmd_send_appleevent(const Td1View *req, TdReply *rep)
     key_text(rep, "APP", app);
 }
 
+/* The short text is the start of the message. Returns become spaces.
+   The body keeps the original bytes, so this does not write a NUL there. */
+static void script_text(const uint8_t *src, int n, char *dst, int cap)
+{
+    int i = 0;
+    int o = 0;
+    if (!dst || cap < 1) return;
+    if (!src || n < 0) n = 0;
+    while (i < n && o + 1 < cap) {
+        char c = (char)src[i++];
+        if (c == '\t' || c == '\r' || c == '\n' || c == 0) c = ' ';
+        dst[o++] = c;
+    }
+    dst[o] = 0;
+}
+
+static void cmd_execute_applescript(const Td1View *req, TdReply *rep)
+{
+    NlOsaResult r;
+    const void *src;
+    char msg[TD1_TEXT_LEN];
+    int n;
+    if (!req || req->nkeys != 0) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "execute_applescript");
+        return;
+    }
+    if (req->body) {
+        if (req->nargs != 0 || req->body_len < 0) {
+            td_reply_err(rep, TD1_ERR_SYNTAX, "execute_applescript");
+            return;
+        }
+        src = req->body;
+        n = req->body_len;
+    } else if (req->nargs == 1) {
+        src = req->args[0];
+        n = (int)strlen(req->args[0]);
+    } else {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "execute_applescript");
+        return;
+    }
+    nl_osa_run(src, n, g_body, NL_OSA_RESULT_MAX, td_app_yield, &r);
+    if (r.kind == NL_OSA_OK || r.kind == NL_OSA_NONE) {
+        td_reply_ok(rep, "execute_applescript");
+        key_i(rep, "BYTES", r.kind == NL_OSA_NONE ? 0 : r.length);
+        td_reply_key(rep, "RESULT", r.kind == NL_OSA_NONE ? "none" : "value");
+        if (r.kind == NL_OSA_OK && r.length > 0) {
+            rep->body = g_body;
+            rep->body_len = r.length;
+        }
+        return;
+    }
+    if (r.kind == NL_OSA_NO_EVENTS) {
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "no events");
+        return;
+    }
+    if (r.kind == NL_OSA_NO_COMPONENTS) {
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "no components");
+        return;
+    }
+    if (r.kind == NL_OSA_NO_APPLESCRIPT) {
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "no applescript");
+        return;
+    }
+    if (r.kind == NL_OSA_EMPTY) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "empty");
+        return;
+    }
+    if (r.kind == NL_OSA_BAD) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "bad");
+        return;
+    }
+    if (r.kind == NL_OSA_TOO_BIG) {
+        td_reply_err(rep, TD1_ERR_TOOBIG, "too big");
+        if (r.stage[0]) td_reply_key(rep, "STAGE", r.stage);
+        return;
+    }
+    if (r.kind == NL_OSA_OS) {
+        td_reply_err(rep, r.number, r.stage[0] ? r.stage : "execute_applescript");
+        return;
+    }
+    if (r.kind == NL_OSA_SCRIPT) {
+        script_text(g_body, r.length, msg, (int)sizeof msg);
+        if (!msg[0]) td_copy(msg, (int)sizeof msg, r.stage[0] ? r.stage : "execute_applescript");
+        td_reply_err(rep, r.number, msg);
+        if (r.stage[0]) td_reply_key(rep, "STAGE", r.stage);
+        key_i(rep, "BYTES", r.length);
+        if (r.length > 0) {
+            rep->body = g_body;
+            rep->body_len = r.length;
+        }
+        return;
+    }
+    td_reply_err(rep, TD1_ERR_UNAVAIL, "execute_applescript");
+}
+
 /* TIMEOUT= wins. Otherwise a trailing all-digit word is the timeout.
    Default 5 seconds, capped at 60. Zero polls once. */
 static int take_timeout(const Td1View *req, int *nkeep, int *timeout)
@@ -2735,6 +2831,7 @@ int td_dispatch(void *ctx, const Td1View *req, TdReply *rep)
     else if (td_eq(req->cmd, "open_document")) cmd_open_document(req, rep);
     else if (td_eq(req->cmd, "quit_app")) cmd_quit_app(req, rep);
     else if (td_eq(req->cmd, "send_appleevent")) cmd_send_appleevent(req, rep);
+    else if (td_eq(req->cmd, "execute_applescript")) cmd_execute_applescript(req, rep);
     else if (td_eq(req->cmd, "wait_for_process")) cmd_wait_process(req, rep);
     else if (td_eq(req->cmd, "wait_for_window")) cmd_wait_window(req, rep);
     else if (td_cmd_files(req, rep)) {

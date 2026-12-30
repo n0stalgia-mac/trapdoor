@@ -13,6 +13,12 @@ An @path on download_file or upload_file is a host file. The client
 chunks MacBinary II. It sends OFFSET, LENGTH, TOTAL, and OVERWRITE.
 TYPE, CREATOR, FLAGS, and RSRC are host-only encode hints.
 
+execute_applescript takes one source. A one-line shell argument is
+quoted on the wire. An argument that contains a newline, or
+execute_applescript @path, is sent as a LEN body. @path is a host file
+of raw bytes (MacRoman). --script stays a command file. A line in it
+can name the source with @.
+
 Paths on the wire are MacRoman. A Unicode code point below 256 that
 MacRoman cannot encode is sent as that byte, so U+0083 is the byte 0x83.
 """
@@ -402,6 +408,7 @@ COMMANDS = {
     "wait_for_screen_change", "wait_for_dialog", "wait_for_process",
     "wait_for_window", "bye", "get_file_info", "download_file",
     "upload_file", "create_folder", "copy_file", "delete_file",
+    "execute_applescript",
 }
 
 
@@ -633,6 +640,17 @@ def group_argv(args):
             out.append(" ".join(quote_token(args[k]) for k in range(i, j)))
             i = j
             continue
+        if word.lower() == "execute_applescript":
+            j = i + 1
+            while j < len(args) and not _is_command_token(args[j]):
+                j += 1
+            if j == i + 1:
+                out.append(word)
+            else:
+                source = " ".join(args[i + 1:j])
+                out.append(word + " " + quote_token(source))
+            i = j
+            continue
         out.append(word)
         i += 1
     return out
@@ -717,6 +735,35 @@ def plan_transfer(raw):
         "rsrc": rsrc,
         "overwrite": overwrite,
     }
+
+
+SCRIPT_MAX = 4096
+
+
+def plan_script(raw):
+    """Describe an execute_applescript body. None when it stays one argument.
+
+    A one-line source is left for prepare_command, which quotes it.
+    A newline in that argument, or @path, is a LEN body of at most 4096
+    bytes. @path is read as raw bytes. The Mac expects MacRoman.
+    """
+    text, script = _script_text(raw)
+    toks = tokenize_str(text.strip())
+    if len(toks) != 2 or toks[0].lower() != "execute_applescript":
+        return None
+    arg = toks[1]
+    cmd = _wire_bytes(toks[0], script)
+    if arg.startswith("@"):
+        if len(arg) < 2:
+            raise ProtoError("local path")
+        body = _read_capped(_host_path(arg[1:], script), SCRIPT_MAX)
+        return {"cmd": cmd, "body": body}
+    if "\n" in arg or "\r" in arg:
+        body = _wire_bytes(arg, script)
+        if len(body) > SCRIPT_MAX:
+            raise ProtoError("too big")
+        return {"cmd": cmd, "body": body}
+    return None
 
 
 def _read_capped(path, cap):
@@ -895,10 +942,15 @@ def run_commands(sock, token, commands, timeout, log_path, no_bye):
             if st:
                 status = 1
             continue
-        line = raw if isinstance(raw, bytes) else to_mac(raw)
-        if not line.strip():
-            continue
-        command_body, png = prepare_command(line)
+        scripted = plan_script(raw)
+        if scripted:
+            command_body = assemble_command(scripted["cmd"], [], [], scripted["body"])
+            png = None
+        else:
+            line = raw if isinstance(raw, bytes) else to_mac(raw)
+            if not line.strip():
+                continue
+            command_body, png = prepare_command(line)
         if command_body.lower().startswith(b"bye"):
             sent_bye = True
         deadline = time.time() + timeout
@@ -1272,6 +1324,49 @@ def self_test():
     assert plan["local"] == "/tmp/caf\u00e9.bin"
     assert plan_transfer(b"download_file HD:A OFFSET=0") is None
     assert plan_transfer("ls") is None
+
+    wire, _png = prepare_command(b'execute_applescript "return 6 * 7"')
+    assert b'execute_applescript "return 6 * 7"' in wire
+    assert b"LEN " not in wire
+    grouped = group_argv(["execute_applescript", "return 6 * 7", "ping"])
+    assert grouped == ['execute_applescript "return 6 * 7"', "ping"]
+    assert plan_script(grouped[0]) is None
+    multiline = 'execute_applescript "return 1\nreturn 2"'
+    planned = plan_script(multiline)
+    assert planned is not None and planned["cmd"] == b"execute_applescript"
+    assert planned["body"] == b"return 1\nreturn 2"
+    framed = assemble_command(planned["cmd"], [], [], planned["body"])
+    assert framed.startswith(b"execute_applescript\rLEN ")
+    head, rest = framed.split(b"LEN ", 1)
+    assert b"\n" not in head and b"return 2" not in head
+    assert rest.endswith(b"\rreturn 1\nreturn 2.\r") or planned["body"] in framed
+    assert b"LEN " in framed.split(planned["body"], 1)[0]
+    import tempfile
+    fd, path = tempfile.mkstemp()
+    os.write(fd, b'return 1\rreturn 2\r')
+    os.close(fd)
+    try:
+        planned = plan_script("execute_applescript @" + path)
+        assert planned["body"] == b"return 1\rreturn 2\r"
+        framed = assemble_command(planned["cmd"], [], [], planned["body"])
+        assert framed.startswith(b"execute_applescript\rLEN ")
+        assert b"@" not in framed.split(b"LEN ", 1)[0]
+        big = path + ".big"
+        with open(big, "wb") as handle:
+            handle.write(b"x" * (SCRIPT_MAX + 1))
+        try:
+            plan_script("execute_applescript @" + big)
+            raise AssertionError("script too big")
+        except ProtoError:
+            pass
+        os.unlink(big)
+    finally:
+        os.unlink(path)
+    try:
+        plan_script('execute_applescript "' + ("x\n" * (SCRIPT_MAX + 1)) + '"')
+        raise AssertionError("newline too big")
+    except ProtoError:
+        pass
     print("self-test ok")
     return 0
 

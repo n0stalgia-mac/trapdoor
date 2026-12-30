@@ -47,7 +47,7 @@ Headers are at most 1 KB, not counting a `LEN` body.
 
 ## Commands
 
-`ping`, `caps`, `about`, `status`, `ls`, `vols`, `get_file_info`, `download_file`, `upload_file`, `create_folder`, `copy_file`, `delete_file`, `launch`, `apps`, `activate_app`, `open_document`, `quit_app`, `send_appleevent`, `front`, `windows`, `front_window`, `front_state`, `menus`, `menu_items`, `menu_select`, `dialog_text`, `controls`, `click_control`, `click`, `move`, `mouse_drag`, `key`, `type`, `type_text`, `get_clipboard`, `set_clipboard`, `screenshot`, `screen_sig`, `wait_for_screen_change`, `wait_for_dialog`, `wait_for_process`, `wait_for_window`, `bye`.
+`ping`, `caps`, `about`, `status`, `ls`, `vols`, `get_file_info`, `download_file`, `upload_file`, `create_folder`, `copy_file`, `delete_file`, `launch`, `apps`, `activate_app`, `open_document`, `quit_app`, `send_appleevent`, `execute_applescript`, `front`, `windows`, `front_window`, `front_state`, `menus`, `menu_items`, `menu_select`, `dialog_text`, `controls`, `click_control`, `click`, `move`, `mouse_drag`, `key`, `type`, `type_text`, `get_clipboard`, `set_clipboard`, `screenshot`, `screen_sig`, `wait_for_screen_change`, `wait_for_dialog`, `wait_for_process`, `wait_for_window`, `bye`.
 
 `launch` uses `LaunchApplication` and needs a file path (`"HD:Text:SimpleText"`). `click x y` takes an optional repeat count. `key` takes a name (`return`, `left`, `a`, `shift`) and optional modifier words after it. `type` and `type_text` take quoted text. `bye` closes this connection. In reverse mode the agent dials again.
 
@@ -158,7 +158,7 @@ wait_for_dialog TIMEOUT=5
 
 The timeout is seconds, default 5, capped at 60. Zero polls once. The reply is `OK` with `FOUND` and `CHANGED` set to the same `1` or `0`, plus `TIMEOUT`. When one is found, also `APP`, `TITLE`, and `KIND`.
 
-`activate_app`, `open_document`, `quit_app`, `send_appleevent`, and `wait_for_process` need the Process Manager. On System 6 they return `1008` `no process` and do not call that trap. `open_document` and `quit_app` and `send_appleevent` also need the Apple Event Manager (`1008` `no events`). `wait_for_window` works on System 6: there is one application, and both scopes read it.
+`activate_app`, `open_document`, `quit_app`, `send_appleevent`, and `wait_for_process` need the Process Manager. On System 6 they return `1008` `no process` and do not call that trap. `open_document` and `quit_app` and `send_appleevent` also need the Apple Event Manager (`1008` `no events`). `execute_applescript` needs it too, and also the Component Manager and the AppleScript component (`1008` `no components`, `1008` `no applescript`). `wait_for_window` works on System 6: there is one application, and both scopes read it.
 
 `activate_app <name>` brings a running application to the front with `SetFrontProcess`. Further words are joined, so `activate_app Simple Text` is one name. The name is at most 31 characters. A longer name, or no name, is `1001`. The name is matched as described below. If that process is already front, the reply is immediate. Otherwise the agent waits until `GetFrontProcess` names it, or about 120 ticks, or 80 yields, whichever comes first. The reply is `OK` with `APP` set to the process name the system reports. `1008` `no sync` if it does not become front. Not running is `-600` `not running`. A `SetFrontProcess` error is that OSErr.
 
@@ -192,6 +192,50 @@ quit_app SimpleText
 send_appleevent aevt quit SimpleText
 send_appleevent aevt oapp SIG=ttxt
 ```
+
+`execute_applescript` runs one AppleScript when the Open Scripting Architecture is present. The source is either one quoted argument or a `LEN` body and no arguments. A key, both forms together, or any other argument count is `1001` `execute_applescript`. The argument is at most 255 bytes. A return ends the header line, so a script of more than one line is a body. The body is at most 4096 bytes. A larger body is `1006` before the command runs. An empty script, or one that is only spaces, tabs, and returns, is `1001` `empty`. A zero byte in the source is `1001` `bad`. Line feeds and CRLF in the source become returns before it is compiled.
+
+```
+execute_applescript "return 6 * 7"
+```
+
+```
+execute_applescript
+LEN 26
+return 6 * 7
+return "ok"
+.
+```
+
+The second example's body is 26 bytes: `return 6 * 7`, a return, `return "ok"`, and a return. The bytes are MacRoman. The host client sends a one-line shell argument as the quoted form. An argument that contains a newline, or `execute_applescript @/path/to/file`, is sent as the body. `@` names a host file of raw bytes, which should be MacRoman. A script whose text starts with `@` has to be a body, because the client treats a leading `@` as a host path. `--script` is still a command file. A line in that file can name the source with `@`. The client joins shell words after `execute_applescript` until the next command.
+
+A value is `OK` `execute_applescript`, `BYTES` (the display length), and `RESULT` `value`. The body is the AppleScript display text, including the quotes AppleScript puts on a string. There is no `LEN` key. A script that returns no value is `BYTES` 0 and `RESULT` `none`, with no body. A value whose display is empty is `BYTES` 0 and `RESULT` `value`.
+
+```
+TD1 n OK 0 execute_applescript
+BYTES 2
+RESULT value
+LEN 2
+42
+.
+```
+
+A script error is `ERR`, the AppleScript error number, and a short message. `STAGE` is `compile`, `runtime`, or `display`. `BYTES` is the message length. The body is the message when `BYTES` is not 0. A message longer than 8192 bytes is cut to 8192, and `BYTES` is that length. The number is still the AppleScript number. Returns in the short text are spaces. The body keeps the returns. When the component returns no message, the short text is the stage and there is no body.
+
+```
+TD1 n ERR 5 user error
+STAGE runtime
+BYTES 10
+LEN 10
+user error
+.
+```
+
+A display longer than 8192 bytes is `1006` `too big` with `STAGE` `display`. The script has already run. A toolbox error while building the source descriptor is that OSErr and the text `source`.
+
+Without the Apple Event Manager the reply is `1008` `no events`. Without the Component Manager it is `1008` `no components`. When the AppleScript component cannot be opened, or `AppleScriptLib` is missing, it is `1008` `no applescript`. System 6 hits `no events` and does not call those traps. A failed open is not cached. A component that opens is kept for the life of the process. Each command disposes its script id, result id, and descriptors.
+
+The component's active proc calls `td_app_yield` at most once per tick while the script compiles or runs, so the Mac still handles events and MacTCP. The socket is not read until the script returns. There is no timeout. A script runs to completion.
 
 `wait_for_process <name> [seconds]` waits, yielding through `td_app_yield`, until a process with that name is running. The name is joined. It is at most 31 characters (`1001` when it is longer or empty, including when waiting until it is gone). The timeout is seconds, default 5, capped at 60. Zero polls once.
 

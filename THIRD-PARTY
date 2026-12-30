@@ -53,6 +53,19 @@ and the commands are TD1 lines.
 Trapdoor `src/td_files.c` is the TD1 command layer on top of those calls.
 It carries the same copyright notice.
 
+From native/classic/script.c: compile a text descriptor, execute it,
+display the value as text, and read the error number and the error
+string. The component subtype is `ascr`. Each call disposes the script
+id, the result id, and the descriptors. Trapdoor opens the component
+once. On 68K the calls are Component Manager traps, and only after
+Gestalt says the manager is present. On PowerPC the entry points are
+resolved from AppleScriptLib at runtime, so the application still
+launches when that library is absent. The active proc yields. It does
+not enforce Sprout's timeout.
+
+    include/nillib/nl_osa.h
+    src/mac/nl_osa.c
+
 Each of those files carries the same copyright notice. The license follows.
 
 MIT License
