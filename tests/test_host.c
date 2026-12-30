@@ -1,6 +1,7 @@
 /* Host tests: quoting, TD1 round trip, session, packbits, key codes. */
 #include "td_keys.h"
 #include "td_session.h"
+#include "nillib/nl_samp.h"
 #include "nillib/packbits.h"
 #include "nillib/td1.h"
 
@@ -175,6 +176,119 @@ static void test_pack(void)
     check(enc[0] == (uint8_t)(1 - 5) && enc[1] == 'A', "run of five");
 }
 
+static void test_samp(void)
+{
+    uint8_t src[8];
+    uint8_t dst[8];
+    uint8_t clut[12];
+    char hex[9];
+    uint32_t sig;
+    uint32_t again;
+    memset(src, 0, sizeof src);
+    src[0] = 0x80;
+    memset(dst, 0, sizeof dst);
+    check(nl_samp_row(src, 1, 1, 0, 8, 1, 1, NULL, 0, dst) == 0, "mono 1-bit");
+    check(dst[0] == 0x80, "1-bit black stays black");
+    src[0] = 1;
+    src[1] = 0;
+    src[2] = 0;
+    src[3] = 0;
+    memset(clut, 0, sizeof clut);
+    clut[0] = 255;
+    clut[1] = 255;
+    clut[2] = 255;
+    clut[3] = 255;
+    clut[4] = 255;
+    clut[5] = 255;
+    memset(dst, 0, sizeof dst);
+    check(nl_samp_row(src, 4, 8, 0, 2, 2, 1, clut, 2, dst) == 0, "mono step");
+    check(dst[0] == 0x80, "step 2 keeps the black sample");
+    check(nl_samp_step(640, 1, 320) == 2, "maxw 320");
+    check(nl_samp_step(640, 1, 200) == 4, "maxw 200");
+    check(nl_samp_step(640, 4, 300) == 4, "step wins over a finer maxw");
+    check(nl_samp_step(333, 1, 120) == 3, "333 into 120");
+    check(nl_samp_count(333, 3) == 111, "333 samples to 111");
+    check(nl_samp_sig_step(640, 480) == 8, "640 sig step");
+    check(nl_samp_sig_step(512, 342) == 8, "512 sig step");
+    check(nl_samp_sig_step(1024, 768) == 16, "1024 sig step");
+    check(nl_samp_black(0x7C00u, 16, NULL, 0) == 1, "pure red is black");
+    check(nl_samp_black(0x03E0u, 16, NULL, 0) == 0, "pure green is white");
+    check(nl_samp_black(0x001Fu, 16, NULL, 0) == 1, "pure blue is black");
+    sig = nl_samp_sig_begin(8, 1, 8, 2);
+    sig = nl_samp_sig_mix(sig, 3);
+    nl_samp_sig_hex(sig, hex);
+    check(strcmp(hex, "56c61765") == 0, "sig golden");
+    src[0] = 3;
+    src[1] = 9;
+    again = nl_samp_sig_row(nl_samp_sig_begin(8, 1, 8, 2), src, 2, 8, 0, 1, 2);
+    check(again == sig, "sig row matches mix");
+    src[0] = 4;
+    check(nl_samp_sig_row(nl_samp_sig_begin(8, 1, 8, 2), src, 2, 8, 0, 1, 2) != sig,
+          "sig changes with the pixel");
+    memset(src, 0, sizeof src);
+    src[0] = 0x12;
+    src[1] = 0x34;
+    src[2] = 0xAA;
+    src[3] = 0xBB;
+    src[4] = 0x56;
+    src[5] = 0x78;
+    src[6] = 0xFF;
+    src[7] = 0xFF;
+    memset(dst, 0, sizeof dst);
+    check(nl_samp_row(src, 8, 16, 0, 2, 2, 0, NULL, 0, dst) == 0, "16-bit step");
+    check(dst[0] == 0x12 && dst[1] == 0x34 && dst[2] == 0x56 && dst[3] == 0x78,
+          "16-bit keeps every second word");
+    src[0] = 0xAA;
+    memset(dst, 0, sizeof dst);
+    check(nl_samp_row(src, 1, 1, 0, 4, 2, 0, NULL, 0, dst) == 0, "point checker");
+    check(dst[0] == 0xF0, "point sample of a checker is solid");
+    src[0] = 0x80;
+    memset(dst, 0, sizeof dst);
+    {
+        uint8_t inv[12];
+        memset(inv, 0, sizeof inv);
+        inv[6] = 255;
+        inv[7] = 255;
+        inv[8] = 255;
+        inv[9] = 255;
+        inv[10] = 255;
+        inv[11] = 255;
+        check(nl_samp_row(src, 1, 1, 0, 8, 1, 1, inv, 2, dst) == 0, "mono invert");
+        check(dst[0] == 0x7F, "inverted 1-bit is one byte");
+    }
+    src[0] = 0xAA;
+    src[1] = 0x55;
+    memset(dst, 0, sizeof dst);
+    check(nl_samp_area(src, 1, 1, 0, 8, 4, 2, 2, 0, 0, NULL, 0, dst) == 0,
+          "area checker");
+    check(dst[0] == 0xA0, "checker stays patterned");
+    src[0] = 0xFF;
+    src[1] = 0xFF;
+    memset(dst, 0, sizeof dst);
+    check(nl_samp_area(src, 1, 1, 0, 8, 4, 2, 2, 0, 0, NULL, 0, dst) == 0,
+          "area black");
+    check(dst[0] == 0xF0, "solid black stays black");
+    src[0] = 0x00;
+    src[1] = 0x00;
+    memset(dst, 0, sizeof dst);
+    check(nl_samp_area(src, 1, 1, 0, 8, 4, 2, 2, 0, 0, NULL, 0, dst) == 0,
+          "area white");
+    check(dst[0] == 0x00, "solid white stays white");
+    src[0] = 0xAA;
+    src[1] = 0x55;
+    src[2] = 0xAA;
+    src[3] = 0x55;
+    memset(dst, 0, sizeof dst);
+    check(nl_samp_area(src, 1, 1, 0, 8, 2, 4, 4, 0, 0, NULL, 0, dst) == 0,
+          "area step 4");
+    check(dst[0] == 0x80, "step 4 checker is half black");
+    src[0] = 0x80;
+    memset(dst, 0, sizeof dst);
+    check(nl_samp_area(src, 1, 1, 0, 8, 8, 1, 1, 0, 1, NULL, 0, dst) == 0,
+          "area step 1");
+    check(dst[0] == 0x80, "area step 1 copies");
+}
+
 static void test_keys(void)
 {
     unsigned char code = 0, ch = 0;
@@ -198,6 +312,7 @@ int main(void)
     test_session();
     test_pack();
     test_keys();
+    test_samp();
     if (g_fail) {
         fprintf(stderr, "%d failed\n", g_fail);
         return 1;

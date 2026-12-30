@@ -13,6 +13,7 @@ add_application(Trapdoor
     src/Trapdoor.r
     ${NILLIB}/src/td1/td1.c
     ${NILLIB}/src/packbits/packbits.c
+    ${NILLIB}/src/samp/nl_samp.c
     ${NILLIB}/src/mactcp/mtcplisten.c
     ${NILLIB}/src/mac/nl_tm.c
     ${NILLIB}/src/mac/nl_front.c

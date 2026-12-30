@@ -1,9 +1,11 @@
 Sprout portions Copyright (c) 2026 George Böhnisch, MIT License.
 
-Trapdoor adapts two pieces of Sprout (guest/controls.c): the Time Manager
-sample of another application's window list, and the Cursor Device Manager
-click. Those pieces live in nilLib, which is not part of this repository.
-The NILLIB build variable points at it (default /Users/tycho/work/nillib):
+Trapdoor adapts these pieces of Sprout. They live in nilLib, which is not
+part of this repository. The NILLIB build variable points at it
+(default /Users/tycho/work/nillib).
+
+From guest/controls.c: the Time Manager sample of another application's
+window list, and the Cursor Device Manager click.
 
     include/nillib/nl_front.h
     include/nillib/nl_crsr.h
@@ -11,6 +13,13 @@ The NILLIB build variable points at it (default /Users/tycho/work/nillib):
     src/mac/nl_crsr.c
     src/mac/nl_tm.c
     src/mac/nl_tm.h
+
+From native/classic/capture.c and native/kit/png.c: the sample interval
+(step and max width), the half-luminance 1-bit cut, and a checksum over
+sampled pixels with no second frame.
+
+    include/nillib/nl_samp.h
+    src/samp/nl_samp.c
 
 Each of those files carries the same copyright notice. The license follows.
 

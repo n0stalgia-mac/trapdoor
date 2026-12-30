@@ -5,7 +5,9 @@
 TD1 0 HELLO. --connect HOST:PORT dials a listening agent. Commands are
 extra arguments or lines in --script (the file is MacRoman). A trailing
 *.png on a screenshot command is the local output path, not a wire
-argument. KEY=value tokens become TD1 key lines (screenshot FMT=raw).
+argument. KEY=value tokens become TD1 key lines
+(screenshot FMT=raw STEP=2 MAXW=320 MONO=1, or
+wait_for_screen_change TIMEOUT=5 SIG=0123abcd).
 
 Paths are MacRoman. A Unicode code point below 256 that MacRoman cannot
 encode is sent as that byte, so U+0083 is the byte 0x83.
@@ -163,7 +165,14 @@ def _clut_rgb(clut, index):
     return None
 
 
-def pixels_to_png(path, keys, body):
+def pixels_to_rgb(keys, body):
+    """Decode a screenshot body to 8-bit RGB bytes, one pixel after another.
+
+    W, H, DEPTH, and ROW describe the pixels in the body. STEP, MAXW, MONO,
+    and INDEXED are reported by the Mac so a host can place the image; they
+    are not applied again here. MONO is already 1-bit. INDEXED keeps the CLUT.
+    """
+
     def num(name, default=0):
         if name not in keys:
             return default
@@ -237,7 +246,14 @@ def pixels_to_png(path, keys, body):
                 p = src[x * 4:x * 4 + 4]
                 rgb += bytes((p[1], p[2], p[3]))
         rgb_rows.append(bytes(rgb))
-    write_png(path, w, h, rgb_rows)
+    return w, h, b"".join(rgb_rows)
+
+
+def pixels_to_png(path, keys, body):
+    w, h, rgb = pixels_to_rgb(keys, body)
+    row = w * 3
+    rows = [rgb[i:i + row] for i in range(0, h * row, row)]
+    write_png(path, w, h, rows)
 
 
 def _recv_until(sock, buf, deadline, pred):
@@ -436,6 +452,39 @@ def load_script(path):
     return lines
 
 
+def read_png_rgb(path):
+    data = open(path, "rb").read()
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ProtoError("not a png")
+    i = 8
+    w = h = None
+    idat = bytearray()
+    while i + 12 <= len(data):
+        n = struct.unpack(">I", data[i:i + 4])[0]
+        tag = data[i + 4:i + 8]
+        chunk = data[i + 8:i + 8 + n]
+        i += 12 + n
+        if tag == b"IHDR":
+            w, h, depth, color, _comp, _filt, _inter = struct.unpack(">IIBBBBB", chunk)
+            if depth != 8 or color != 2:
+                raise ProtoError("png is not 8-bit rgb")
+        elif tag == b"IDAT":
+            idat.extend(chunk)
+        elif tag == b"IEND":
+            break
+    raw = zlib.decompress(bytes(idat))
+    stride = 1 + w * 3
+    if len(raw) < h * stride:
+        raise ProtoError("png short")
+    rgb = bytearray()
+    for y in range(h):
+        row = raw[y * stride:(y + 1) * stride]
+        if row[0] != 0:
+            raise ProtoError("png filter")
+        rgb.extend(row[1:])
+    return w, h, bytes(rgb)
+
+
 def self_test():
     # U+0083 is not a MacRoman character; the byte must pass through.
     # U+00C9 is MacRoman 0x83 (E acute).
@@ -449,6 +498,19 @@ def self_test():
     body, png = prepare_command(b"screenshot FMT=raw out.PNG")
     assert png.lower().endswith(b".png")
     assert b"FMT raw" in body
+    body, png = prepare_command(b"screenshot 0 0 64 48 STEP=4 MAXW=40 MONO=1 shot.png")
+    assert png == b"shot.png"
+    assert b"STEP 4" in body and b"MAXW 40" in body and b"MONO 1" in body
+    assert b"shot.png" not in body
+    body, png = prepare_command(b"screenshot INDEXED=1 FMT=raw")
+    assert png is None and b"INDEXED 1" in body and b"FMT raw" in body
+    body, png = prepare_command(b"screen_sig")
+    assert png is None and body.lower().startswith(b"screen_sig")
+    body, png = prepare_command(b"wait_for_screen_change 5 SIG=56c61765")
+    assert b"wait_for_screen_change 5" in body.lower()
+    assert b"SIG 56c61765" in body
+    body, png = prepare_command(b"wait_for_screen_change TIMEOUT=9 SIG=aabbccdd")
+    assert b"TIMEOUT 9" in body and b"SIG aabbccdd" in body
     enc, used = packbits_decode(bytes([0xFC, 0x41]), 5)
     assert enc == b"AAAAA" and used == 2
     enc, used = packbits_decode(bytes([2, 65, 66, 67]), 3)
@@ -458,21 +520,42 @@ def self_test():
     packed = bytes([0x00, 0x80])  # one literal
     clut = struct.pack(">HHH", 65535, 65535, 65535) + struct.pack(">HHH", 0, 0, 0)
     payload = clut + packed + packed
-    keys = {"W": "2", "H": "2", "DEPTH": "1", "ROW": "1", "FMT": "packbits", "CLUT": "2"}
+    keys = {
+        "W": "2", "H": "2", "DEPTH": "1", "ROW": "1", "FMT": "packbits", "CLUT": "2",
+        "STEP": "1", "MONO": "1", "INDEXED": "0",
+    }
     write_path = "/tmp/trapdoor-self.png"
     pixels_to_png(write_path, keys, payload)
-    data = open(write_path, "rb").read()
-    assert data.startswith(b"\x89PNG\r\n\x1a\n")
-    assert b"IHDR" in data
-    # 8-bit 1x1 index 1 with a red CLUT entry.
+    pw, ph, rgb = read_png_rgb(write_path)
+    assert (pw, ph) == (2, 2)
+    assert rgb == b"\x00\x00\x00\xff\xff\xff" * 2
+    # 8-bit indexed, STEP is already applied by the Mac. Index 1 is red.
     clut = struct.pack(">HHH", 0, 0, 0) + struct.pack(">HHH", 65535, 0, 0)
-    pixels_to_png(write_path, {"W": "1", "H": "1", "DEPTH": "8", "ROW": "1", "FMT": "raw", "CLUT": "2"},
-                  clut + b"\x01")
-    # 16-bit pure red and 32-bit pure blue.
-    pixels_to_png(write_path, {"W": "1", "H": "1", "DEPTH": "16", "ROW": "2", "FMT": "raw", "CLUT": "0"},
-                  bytes([0x7C, 0x00]))
-    pixels_to_png(write_path, {"W": "1", "H": "1", "DEPTH": "32", "ROW": "4", "FMT": "raw", "CLUT": "0"},
-                  bytes([0x00, 0x00, 0x00, 0xFF]))
+    pixels_to_png(write_path, {
+        "W": "1", "H": "1", "DEPTH": "8", "ROW": "1", "FMT": "raw", "CLUT": "2",
+        "STEP": "4", "INDEXED": "1", "SRCW": "4", "SRCH": "4",
+    }, clut + b"\x01")
+    pw, ph, rgb = read_png_rgb(write_path)
+    assert (pw, ph) == (1, 1) and rgb == b"\xff\x00\x00"
+    # 4-bit indexed: high nibble then low nibble, CLUT white then red.
+    clut4 = struct.pack(">HHH", 65535, 65535, 65535) + struct.pack(">HHH", 65535, 0, 0)
+    pixels_to_png(write_path, {
+        "W": "2", "H": "1", "DEPTH": "4", "ROW": "1", "FMT": "raw", "CLUT": "2",
+        "INDEXED": "1", "STEP": "2",
+    }, clut4 + b"\x01")
+    pw, ph, rgb = read_png_rgb(write_path)
+    assert (pw, ph) == (2, 1) and rgb == b"\xff\xff\xff\xff\x00\x00"
+    # 16-bit pure red and 32-bit pure blue. Direct colour, no CLUT.
+    pixels_to_png(write_path, {
+        "W": "1", "H": "1", "DEPTH": "16", "ROW": "2", "FMT": "raw", "CLUT": "0",
+        "INDEXED": "0", "STEP": "1",
+    }, bytes([0x7C, 0x00]))
+    assert read_png_rgb(write_path)[2] == b"\xff\x00\x00"
+    pixels_to_png(write_path, {
+        "W": "1", "H": "1", "DEPTH": "32", "ROW": "4", "FMT": "raw", "CLUT": "0",
+        "INDEXED": "0", "MONO": "0",
+    }, bytes([0x00, 0x00, 0x00, 0xFF]))
+    assert read_png_rgb(write_path)[2] == b"\x00\x00\xff"
     header = _parse_header([b"TD1 4 OK 0 pong", b"AGENT Trapdoor"])
     assert header["ok"] and header["seq"] == 4 and header["keys"]["AGENT"] == "Trapdoor"
     print("self-test ok")

@@ -938,6 +938,188 @@ static void cmd_about(void *ctx, TdReply *rep)
     td_hello_fill(ctx, rep);
 }
 
+static void key_i(TdReply *rep, const char *key, int v)
+{
+    char b[16];
+    td_fmt_i(v, b, (int)sizeof b);
+    td_reply_key(rep, key, b);
+}
+
+static int norm_sig(const char *s, char out[9])
+{
+    int i;
+    if (!s || !out) return -1;
+    for (i = 0; i < 8; i++) {
+        char c = s[i];
+        if (c >= '0' && c <= '9') out[i] = c;
+        else if (c >= 'a' && c <= 'f') out[i] = c;
+        else if (c >= 'A' && c <= 'F') out[i] = (char)(c - 'A' + 'a');
+        else return -1;
+    }
+    if (s[8] != 0) return -1;
+    out[8] = 0;
+    return 0;
+}
+
+static int shot_keys(const Td1View *req, TdShotIn *in, TdReply *rep)
+{
+    const char *step = td_view_key(req, "STEP");
+    const char *maxw = td_view_key(req, "MAXW");
+    const char *mono = td_view_key(req, "MONO");
+    const char *indexed = td_view_key(req, "INDEXED");
+    const char *fmt = td_view_key(req, "FMT");
+    int v;
+    in->raw = (fmt && td_eq(fmt, "raw")) ? 1 : 0;
+    in->step = 1;
+    in->maxw = 0;
+    in->mono = 0;
+    in->indexed = 0;
+    if (step) {
+        if (parse_int(step, &v) || (v != 1 && v != 2 && v != 4)) {
+            td_reply_err(rep, TD1_ERR_SYNTAX, "screenshot");
+            return -1;
+        }
+        in->step = v;
+    }
+    if (maxw) {
+        if (parse_int(maxw, &v) || v < 1 || v > 4096) {
+            td_reply_err(rep, TD1_ERR_SYNTAX, "screenshot");
+            return -1;
+        }
+        in->maxw = v;
+    }
+    if (mono) {
+        if (parse_int(mono, &v) || (v != 0 && v != 1)) {
+            td_reply_err(rep, TD1_ERR_SYNTAX, "screenshot");
+            return -1;
+        }
+        in->mono = v;
+    }
+    if (indexed) {
+        if (parse_int(indexed, &v) || (v != 0 && v != 1)) {
+            td_reply_err(rep, TD1_ERR_SYNTAX, "screenshot");
+            return -1;
+        }
+        in->indexed = v;
+    }
+    if (in->mono && in->indexed) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "screenshot");
+        return -1;
+    }
+    return 0;
+}
+
+static void sig_keys(TdReply *rep, const char *sig, int w, int h, int depth, int step)
+{
+    td_reply_key(rep, "SIG", sig);
+    key_i(rep, "W", w);
+    key_i(rep, "H", h);
+    key_i(rep, "DEPTH", depth);
+    key_i(rep, "STEP", step);
+}
+
+static void cmd_screen_sig(TdReply *rep)
+{
+    char sig[9];
+    int w = 0;
+    int h = 0;
+    int depth = 0;
+    int step = 0;
+    if (td_screen_sig(sig, &w, &h, &depth, &step) != 0) {
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "no screen");
+        return;
+    }
+    td_reply_ok(rep, "screen_sig");
+    sig_keys(rep, sig, w, h, depth, step);
+}
+
+/* Samples, then yields, until the signature differs or the tick budget ends.
+   td_app_yield polls MacTCP and delivers queued input between samples. */
+static void cmd_wait_screen(const Td1View *req, TdReply *rep)
+{
+    const char *tkey = td_view_key(req, "TIMEOUT");
+    const char *skey = td_view_key(req, "SIG");
+    const char *sig = NULL;
+    char norm[9];
+    char base[9];
+    char now[9];
+    int timeout = 5;
+    int given = 0;
+    int changed = 0;
+    int spins = 0;
+    int w = 0;
+    int h = 0;
+    int depth = 0;
+    int step = 0;
+    unsigned long start;
+    long limit;
+    if (!req) return;
+    if (req->nargs > 2) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "wait_for_screen_change");
+        return;
+    }
+    if (req->nargs >= 1 && parse_int(req->args[0], &timeout)) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "wait_for_screen_change");
+        return;
+    }
+    if (req->nargs >= 2) sig = req->args[1];
+    if (tkey && parse_int(tkey, &timeout)) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "wait_for_screen_change");
+        return;
+    }
+    if (skey) sig = skey;
+    if (timeout < 0) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "wait_for_screen_change");
+        return;
+    }
+    if (timeout > 60) timeout = 60;
+    if (sig) {
+        if (norm_sig(sig, norm)) {
+            td_reply_err(rep, TD1_ERR_SYNTAX, "wait_for_screen_change");
+            return;
+        }
+        memcpy(base, norm, 9);
+        given = 1;
+    }
+    start = TickCount();
+    limit = (long)timeout * 60L;
+    now[0] = 0;
+    if (!given) {
+        if (td_screen_sig(base, &w, &h, &depth, &step) != 0) {
+            td_reply_err(rep, TD1_ERR_UNAVAIL, "no screen");
+            return;
+        }
+        memcpy(now, base, 9);
+        if (timeout == 0) {
+            td_reply_ok(rep, "wait_for_screen_change");
+            key_i(rep, "CHANGED", 0);
+            sig_keys(rep, base, w, h, depth, step);
+            key_i(rep, "TIMEOUT", timeout);
+            return;
+        }
+    }
+    while (spins++ < 8000) {
+        if (given) {
+            if (td_screen_sig(now, &w, &h, &depth, &step) != 0) {
+                td_reply_err(rep, TD1_ERR_UNAVAIL, "no screen");
+                return;
+            }
+            if (strcmp(now, base) != 0) {
+                changed = 1;
+                break;
+            }
+        }
+        if ((long)(TickCount() - start) >= limit) break;
+        td_app_yield();
+        given = 1;
+    }
+    if (!now[0]) memcpy(now, base, 9);
+    td_reply_ok(rep, "wait_for_screen_change");
+    key_i(rep, "CHANGED", changed);
+    sig_keys(rep, now, w, h, depth, step);
+    key_i(rep, "TIMEOUT", timeout);
+}
+
 static void fill_machine(TdReply *rep)
 {
     long arch = 0;
@@ -1039,18 +1221,24 @@ int td_dispatch(void *ctx, const Td1View *req, TdReply *rep)
     else if (td_eq(req->cmd, "key")) cmd_key(req, rep);
     else if (td_eq(req->cmd, "type")) cmd_type(req, rep);
     else if (td_eq(req->cmd, "screenshot")) {
-        int raw = 0;
-        const char *fmt = td_view_key(req, "FMT");
-        if (fmt && td_eq(fmt, "raw")) raw = 1;
-        if (req->nargs == 0) td_capture(0, 0, 0, 0, 1, raw, rep);
-        else if (req->nargs == 4) {
-            int x, y, w, h;
-            if (parse_int(req->args[0], &x) || parse_int(req->args[1], &y) ||
-                parse_int(req->args[2], &w) || parse_int(req->args[3], &h))
+        TdShotIn in;
+        memset(&in, 0, sizeof in);
+        if (shot_keys(req, &in, rep)) {
+            /* shot_keys already replied. */
+        } else if (req->nargs == 0) {
+            in.full = 1;
+            td_capture(&in, rep);
+        } else if (req->nargs == 4) {
+            if (parse_int(req->args[0], &in.x) || parse_int(req->args[1], &in.y) ||
+                parse_int(req->args[2], &in.w) || parse_int(req->args[3], &in.h))
                 td_reply_err(rep, TD1_ERR_SYNTAX, "screenshot");
-            else td_capture(x, y, w, h, 0, raw, rep);
+            else td_capture(&in, rep);
         } else td_reply_err(rep, TD1_ERR_SYNTAX, "screenshot");
-    } else if (td_eq(req->cmd, "bye")) td_reply_ok(rep, "bye");
+    } else if (td_eq(req->cmd, "screen_sig")) {
+        if (req->nargs != 0) td_reply_err(rep, TD1_ERR_SYNTAX, "screen_sig");
+        else cmd_screen_sig(rep);
+    } else if (td_eq(req->cmd, "wait_for_screen_change")) cmd_wait_screen(req, rep);
+    else if (td_eq(req->cmd, "bye")) td_reply_ok(rep, "bye");
     else td_reply_err(rep, TD1_ERR_UNKNOWN, "unknown");
     return 0;
 }
