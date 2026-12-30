@@ -16,10 +16,21 @@
 #include <OSUtils.h>
 #include <Quickdraw.h>
 
-enum { kShotCap = 400000, kScratch = 8192, kMaxEdge = 4096 };
+enum { kShotCap = 400000, kScratch = 8192, kMaxEdge = 4096, kGridMax = 8192 };
 
 static unsigned char *g_buf;
 static int g_cap;
+
+typedef struct GridSlot {
+    int valid;
+    int cols;
+    int rows;
+    int step;
+    int n;
+    char sig[9];
+} GridSlot;
+
+static GridSlot g_grid[2];
 /* Source colour table for a mono pass. Not a second framebuffer. */
 static unsigned char g_clut[256 * 6];
 static int g_clut_n;
@@ -453,6 +464,9 @@ void td_capture(const TdShotIn *in, TdReply *rep)
     long need;
     memset(&s, 0, sizeof s);
     if (!rep) return;
+    /* The picture is written over the stored grids. */
+    td_screen_forget(0);
+    td_screen_forget(1);
     if (!in) {
         td_reply_err(rep, TD1_ERR_SYNTAX, "screenshot");
         return;
@@ -621,7 +635,28 @@ void td_capture(const TdShotIn *in, TdReply *rep)
     rep->body_len = (int)(out - g_buf);
 }
 
-int td_screen_sig(char sig_out[9], int *w, int *h, int *depth, int *step_out)
+/* Two grids sit at the front of the screenshot buffer. Scratch stays
+   at the end, so a wait and a capture are not concurrent and do not
+   share those bytes. */
+static uint32_t *grid_ptr(int slot)
+{
+    unsigned long base;
+    unsigned long bytes;
+    unsigned long end;
+    unsigned long cap_end;
+    if (!g_buf || g_cap <= 0 || slot < 0 || slot > 1) return 0;
+    base = ((unsigned long)g_buf + 3UL) & ~3UL;
+    bytes = (unsigned long)kGridMax * 4UL;
+    end = base + bytes * 2UL;
+    cap_end = (unsigned long)g_buf + (unsigned long)g_cap;
+    if (end + (unsigned long)kScratch > cap_end) return 0;
+    return (uint32_t *)(base + (unsigned long)slot * bytes);
+}
+
+/* slot < 0 hashes only, the same mix as the old screen_sig path.
+   slot 0 or 1 also stores the samples. A skipped pixel is 0 and is
+   not mixed, matching nl_samp_sig_row. */
+static int sample_screen(int slot, char sig_out[9], int *w, int *h, int *depth, int *step_out)
 {
     Src s;
     int sw;
@@ -631,8 +666,12 @@ int td_screen_sig(char sig_out[9], int *w, int *h, int *depth, int *step_out)
     int rows;
     int row;
     int src_depth;
+    int filled = 0;
+    int store = 0;
     uint32_t sig;
+    uint32_t *gp = 0;
     if (!sig_out) return -1;
+    if (slot >= 0 && slot <= 1) g_grid[slot].valid = 0;
     memset(&s, 0, sizeof s);
     cursor_hold();
     open_src(&s);
@@ -652,31 +691,111 @@ int td_screen_sig(char sig_out[9], int *w, int *h, int *depth, int *step_out)
     step = nl_samp_sig_step(sw, sh);
     cols = nl_samp_count(sw, step);
     rows = nl_samp_count(sh, step);
+    if (slot >= 0 && slot <= 1) {
+        gp = grid_ptr(slot);
+        if (gp && cols > 0 && rows > 0 && (long)cols * (long)rows <= (long)kGridMax)
+            store = 1;
+        else
+            gp = 0;
+    }
     sig = nl_samp_sig_begin(sw, sh, src_depth, step);
     for (row = 0; row < rows; row++) {
         int y0 = row * step;
         unsigned char *scratch;
+        uint32_t *dst = 0;
         if (y0 < 0 || y0 >= sh || s.stride <= 0) break;
+        if (store && filled + cols <= kGridMax) dst = gp + filled;
         scratch = (g_buf && g_cap >= kScratch) ? g_buf + g_cap - kScratch : NULL;
         if (scratch && s.stride <= kScratch) {
             copy_src_rows(&s, y0, 1, scratch);
-            sig = nl_samp_sig_row(sig, scratch, s.stride, src_depth, 0, cols, step);
+            sig = nl_samp_sig_grid_row(sig, scratch, s.stride, src_depth, 0, cols, step, dst);
         } else {
             Byte prev = 0;
             int swapped = 0;
             const unsigned char *src;
             mmu_enter(&prev, &swapped);
             src = s.base + (long)y0 * s.stride;
-            sig = nl_samp_sig_row(sig, src, s.stride, src_depth, 0, cols, step);
+            sig = nl_samp_sig_grid_row(sig, src, s.stride, src_depth, 0, cols, step, dst);
             mmu_leave(&prev, swapped);
         }
+        if (dst) filled += cols;
     }
     close_src(&s);
     cursor_drop();
     nl_samp_sig_hex(sig, sig_out);
+    if (slot >= 0 && slot <= 1) {
+        g_grid[slot].cols = cols;
+        g_grid[slot].rows = rows;
+        g_grid[slot].step = step;
+        g_grid[slot].n = filled;
+        memcpy(g_grid[slot].sig, sig_out, 9);
+        g_grid[slot].valid = (store && rows > 0 && filled == cols * rows) ? 1 : 0;
+    }
     if (w) *w = sw;
     if (h) *h = sh;
     if (depth) *depth = src_depth;
     if (step_out) *step_out = step;
+    return 0;
+}
+
+int td_screen_sig(char sig_out[9], int *w, int *h, int *depth, int *step_out)
+{
+    return sample_screen(-1, sig_out, w, h, depth, step_out);
+}
+
+int td_screen_sample(int slot, char sig_out[9], int *w, int *h, int *depth, int *step_out)
+{
+    if (slot < 0 || slot > 1) return -1;
+    return sample_screen(slot, sig_out, w, h, depth, step_out);
+}
+
+int td_screen_match(const char *sig)
+{
+    int i;
+    if (!sig || !sig[0]) return -1;
+    for (i = 0; i < 2; i++) {
+        if (!g_grid[i].valid) continue;
+        if (strcmp(g_grid[i].sig, sig) == 0) return i;
+    }
+    return -1;
+}
+
+int td_screen_kind(int slot_a, int slot_b)
+{
+    uint32_t *pa;
+    uint32_t *pb;
+    if (slot_a < 0 || slot_b < 0 || slot_a > 1 || slot_b > 1) return -1;
+    if (!g_grid[slot_a].valid || !g_grid[slot_b].valid) return -1;
+    if (g_grid[slot_a].cols != g_grid[slot_b].cols ||
+        g_grid[slot_a].rows != g_grid[slot_b].rows ||
+        g_grid[slot_a].step != g_grid[slot_b].step ||
+        g_grid[slot_a].n != g_grid[slot_b].n)
+        return 2;
+    pa = grid_ptr(slot_a);
+    pb = grid_ptr(slot_b);
+    if (!pa || !pb) return -1;
+    return nl_samp_change(pa, pb, g_grid[slot_a].n, g_grid[slot_a].cols, g_grid[slot_a].step);
+}
+
+void td_screen_forget(int slot)
+{
+    if (slot >= 0 && slot <= 1) g_grid[slot].valid = 0;
+}
+
+int td_screen_copy(int dst, int src)
+{
+    uint32_t *pd;
+    uint32_t *ps;
+    if (dst < 0 || src < 0 || dst > 1 || src > 1) return -1;
+    if (!g_grid[src].valid) {
+        g_grid[dst].valid = 0;
+        return -1;
+    }
+    if (dst == src) return 0;
+    pd = grid_ptr(dst);
+    ps = grid_ptr(src);
+    if (!pd || !ps) return -1;
+    memcpy(pd, ps, (size_t)g_grid[src].n * sizeof(uint32_t));
+    g_grid[dst] = g_grid[src];
     return 0;
 }

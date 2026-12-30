@@ -104,6 +104,35 @@ def format_reply(reply, body):
     return head + extra
 
 
+def resource_text(body):
+    """MacRoman text when it is worth reading beside the hex. None otherwise."""
+    if not body or b"\x00" in body:
+        return None
+    text = tc.from_mac(body)
+    useful = 0
+    for ch in text:
+        o = ord(ch)
+        if ch in "\t\r\n" or 32 <= o < 127 or o >= 160:
+            useful += 1
+    if not text or useful * 4 < len(text) * 3:
+        return None
+    return text.replace("\r", "\n")
+
+
+def format_resource(reply, body):
+    head = "TD1 %d %s %s %s" % (
+        reply["seq"], "OK" if reply["ok"] else "ERR", reply["code"], reply["text"])
+    extra = ""
+    if body:
+        extra += "\n" + body.hex()
+        text = resource_text(body)
+        if text:
+            extra += "\n" + text
+    for key, val in reply["keys"].items():
+        extra += "\n  %s %s" % (key, val)
+    return head + extra
+
+
 def need_key(keys, name):
     if name not in keys or keys[name] == "":
         raise tc.ProtoError("missing " + name)
@@ -498,7 +527,10 @@ def do_get_resource(link, args):
     if "length" in args:
         keys.append((b"LENGTH", str(args["length"]).encode("ascii")))
     frame = tc.assemble_command(b"get_resource", [mac_line(args["path"], "path")], keys)
-    return call_frame(link, frame)
+    reply, got = link.command(frame)
+    if not reply["ok"]:
+        return format_reply(reply, got), None, True
+    return format_resource(reply, got), None, False
 
 
 def do_menu_state(link, args):
@@ -563,6 +595,8 @@ def do_wait_screen(link, args):
     token = sig or since
     if token:
         keys.append(("SIG", token.lower()))
+    if "noise" in args:
+        keys.append(("NOISE", "1" if args["noise"] else "0"))
     return call_line(link, "wait_for_screen_change", None, keys)
 
 
@@ -856,12 +890,14 @@ def register():
         NO_ARGS, bare("screen_sig"), read_only=True)
     add("wait_for_screen_change",
         "Wait until the screen signature changes. since or sig is an eight-digit SIG. "
-        "timeout is seconds, from 0 to 60. timeout_ms is converted to seconds.",
+        "timeout is seconds, from 0 to 60. timeout_ms is converted to seconds. "
+        "noise, default true, ignores a blinking caret or the mouse cursor.",
         obj({
             "timeout": integer("Seconds, from 0 to 60. Zero compares once.", 0, 60),
             "timeout_ms": integer("Milliseconds, converted to seconds and capped at 60.", 0, 60000),
             "sig": string("Eight hex digits.", pattern=r"^[0-9a-fA-F]{8}$"),
             "since": string("Sprout name for sig.", pattern=r"^[0-9a-fA-F]{8}$"),
+            "noise": boolean("Ignore a blinking caret or the cursor. Default true."),
         }),
         do_wait_screen, read_only=True)
 
@@ -1163,7 +1199,8 @@ def register():
         }, ("path",)),
         do_list_resources, read_only=True)
     add("get_resource",
-        "Return one resource's bytes by type and id. A compressed resource is the on-disk bytes.",
+        "Return one resource's bytes by type and id, as hex. Readable text is included when the bytes are text. "
+        "A compressed resource is the on-disk bytes.",
         obj({
             "path": string("HFS path of a file."),
             "resource_type": string("Four-character resource type.", minimum=4, maximum=4),
@@ -1644,6 +1681,11 @@ class FakeLink(object):
             return {
                 "seq": seq, "ok": True, "code": 0, "text": "upload_file", "keys": out,
             }, b""
+        if cmd == b"get_resource":
+            return {
+                "seq": seq, "ok": True, "code": 0, "text": "get_resource",
+                "keys": {"BYTES": "4"},
+            }, b"A\x00B\xff"
         text = toks[0].decode("latin-1") if toks else ""
         return {"seq": seq, "ok": True, "code": 0, "text": text, "keys": {}}, b""
 
@@ -1959,6 +2001,16 @@ def _self_test():
     })
     check(got["result"]["isError"] is False, got)
     check(b"ID -1" in fake.sent[-1] and b"TYPE SIZE" in fake.sent[-1], fake.sent[-1])
+    got_text = got["result"]["content"][0]["text"]
+    check("410042ff" in got_text, got_text)
+    check("[4 body bytes]" not in got_text, got_text)
+    check("BYTES 4" in got_text, got_text)
+    quiet = early.dispatch({
+        "jsonrpc": "2.0", "id": 261, "method": "tools/call",
+        "params": {"name": "wait_for_screen_change", "arguments": {"noise": False, "timeout": 0}},
+    })
+    check(quiet["result"]["isError"] is False, quiet)
+    check(b"NOISE 0" in fake.sent[-1] and b"TIMEOUT 0" in fake.sent[-1], fake.sent[-1])
 
     menus_now = early.dispatch({
         "jsonrpc": "2.0", "id": 27, "method": "tools/call",

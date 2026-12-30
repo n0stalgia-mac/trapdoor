@@ -23,4 +23,9 @@ void td_app_yield(void);
 /* 1 when Trapdoor's window is visible and hilited. */
 int td_app_hilited(void);
 
+/* 1 when FindWindow hits Trapdoor's window at this global point.
+   FindWindow only sees this process, so a covering window of another
+   application is invisible here. */
+int td_app_owns_point(int x, int y);
+
 #endif

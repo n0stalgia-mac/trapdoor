@@ -217,6 +217,20 @@ int td_app_hilited(void)
     return w && w->visible && w->hilited;
 }
 
+int td_app_owns_point(int x, int y)
+{
+    Point pt;
+    WindowPtr which = NULL;
+    short part;
+    if (!g_win) return 0;
+    pt.h = (short)x;
+    pt.v = (short)y;
+    part = FindWindow(pt, &which);
+    if (which != g_win) return 0;
+    return part == inContent || part == inDrag || part == inGrow ||
+           part == inGoAway || part == inZoomIn || part == inZoomOut;
+}
+
 static void quit_app(void)
 {
     g_quit = 1;

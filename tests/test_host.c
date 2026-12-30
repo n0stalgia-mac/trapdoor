@@ -228,6 +228,42 @@ static void test_samp(void)
     src[0] = 4;
     check(nl_samp_sig_row(nl_samp_sig_begin(8, 1, 8, 2), src, 2, 8, 0, 1, 2) != sig,
           "sig changes with the pixel");
+    {
+        uint32_t grid[4];
+        uint32_t grow[2];
+        uint32_t gsig;
+        uint32_t rs;
+        uint32_t ga[8];
+        uint32_t gb[8];
+        int gi;
+        src[0] = 3;
+        src[1] = 9;
+        gsig = nl_samp_sig_grid_row(nl_samp_sig_begin(8, 1, 8, 2), src, 2, 8, 0, 1, 2, grid);
+        check(gsig == sig, "grid row matches mix");
+        check(grid[0] == 3, "grid stores the sample");
+        src[0] = 5;
+        gsig = nl_samp_sig_grid_row(nl_samp_sig_begin(4, 1, 8, 2), src, 1, 8, 0, 2, 2, grow);
+        rs = nl_samp_sig_row(nl_samp_sig_begin(4, 1, 8, 2), src, 1, 8, 0, 2, 2);
+        check(gsig == rs, "skipped pixel stays out of the hash");
+        check(grow[0] == 5 && grow[1] == 0, "skipped sample is zero");
+        for (gi = 0; gi < 8; gi++) ga[gi] = gb[gi] = 1;
+        check(nl_samp_change(ga, gb, 8, 4, 8) == 0, "grid identical");
+        gb[1] = 2;
+        check(nl_samp_change(ga, gb, 8, 4, 8) == 1, "one sample is noise");
+        gb[1] = 1;
+        gb[0] = 2;
+        gb[3] = 3;
+        check(nl_samp_change(ga, gb, 8, 4, 8) == 2, "wide row is real");
+        gb[0] = 1;
+        gb[3] = 1;
+        gb[1] = 2;
+        gb[5] = 3;
+        check(nl_samp_change(ga, gb, 8, 4, 8) == 1, "caret column is noise");
+        gb[0] = 9;
+        gb[7] = 9;
+        check(nl_samp_change(ga, gb, 8, 4, 8) == 2, "distant samples are real");
+        check(nl_samp_change(0, gb, 8, 4, 8) == -1, "change rejects null");
+    }
     memset(src, 0, sizeof src);
     src[0] = 0x12;
     src[1] = 0x34;

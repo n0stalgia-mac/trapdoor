@@ -49,9 +49,31 @@ static union {
     NlUiRows rows;
 } g_ui;
 static int g_dirty;
+static int g_posted;
 static int g_have_before;
 static ProcessSerialNumber g_before;
 static unsigned long g_told;
+
+/* Who owned the topmost window at the last click, sampled before it.
+   Unset means the last input was not a click, so a hilited window may
+   still be adopted. Anything else must not call SetFrontProcess unless
+   the sample says the point belongs to Trapdoor. */
+enum {
+    kHitUnset = 0,
+    kHitSelf = 1,
+    kHitFrontOther = 2,
+    kHitBack = 3,
+    kHitDesk = 4,
+    kHitUnknown = 5
+};
+static int g_hit;
+
+static int front_is(ProcessSerialNumber *psn);
+static int wait_front(ProcessSerialNumber *psn);
+static void after_point(int x, int y);
+static void note_posted(void);
+static int classify_point(int x, int y);
+static int append_raw(uint8_t *dst, int cap, int n, const char *s);
 
 typedef struct Comp {
     unsigned char len;
@@ -521,9 +543,23 @@ static void yield_cb(void *ctx)
 static void note_input(void)
 {
     g_dirty = 1;
+    g_posted = 0;
+    g_hit = kHitUnset;
     g_have_before = 0;
     if (nl_process_mgr() && GetFrontProcess(&g_before) == noErr)
         g_have_before = 1;
+}
+
+/* 1 when this click may call SetFrontProcess on Trapdoor. A covering
+   window, a background window, or the desktop must not. */
+static int may_take_front(void)
+{
+    return g_hit == kHitUnset || g_hit == kHitSelf;
+}
+
+static void note_posted(void)
+{
+    g_posted = 1;
 }
 
 static int psn_eq(const ProcessSerialNumber *a, const ProcessSerialNumber *b)
@@ -533,10 +569,11 @@ static int psn_eq(const ProcessSerialNumber *a, const ProcessSerialNumber *b)
 }
 
 /* After a click or key, the front process can change a few ticks later.
-   Wait until it does, or until the input queue has been empty for about a
-   second. Hard stop at 120 ticks. If this window is hilited and Trapdoor
-   was not already front, GetFrontProcess can still name the previous
-   application: report ourselves as soon as the window is hilited. */
+   A posted key settles once the queue has been empty for about a second.
+   A cursor click never posts, so an empty queue is not settled. Adopt
+   Trapdoor only when the click's topmost window was ours, or when this
+   was not a click and our window is hilited. A covering window must not
+   call SetFrontProcess. Hard stop at 120 ticks. */
 static OSErr read_front(ProcessSerialNumber *psn)
 {
     unsigned long start;
@@ -553,7 +590,9 @@ static OSErr read_front(ProcessSerialNumber *psn)
     saw_hi = hi0;
     if (g_have_before && GetCurrentProcess(&self) == noErr && psn_eq(&g_before, &self))
         we_were_front = 1;
-    if (hi0 && !we_were_front && GetCurrentProcess(psn) == noErr) {
+    if (may_take_front() && hi0 && !we_were_front && GetCurrentProcess(psn) == noErr) {
+        if (!front_is(psn) && SetFrontProcess(psn) == noErr)
+            (void)wait_front(psn);
         g_dirty = 0;
         return noErr;
     }
@@ -570,14 +609,17 @@ static OSErr read_front(ProcessSerialNumber *psn)
                 return noErr;
             }
         }
-        if (!we_were_front && td_app_hilited() && GetCurrentProcess(psn) == noErr) {
+        if (may_take_front() && !we_were_front && td_app_hilited() &&
+            GetCurrentProcess(psn) == noErr) {
+            if (!front_is(psn) && SetFrontProcess(psn) == noErr)
+                (void)wait_front(psn);
             g_dirty = 0;
             return noErr;
         }
         if (saw_hi && !td_app_hilited()) {
             empty = 0;
             saw_hi = 0;
-        } else if (td_input_pending() == 0) {
+        } else if (g_posted && td_input_pending() == 0) {
             if (!empty) {
                 empty = 1;
                 stable = t;
@@ -775,7 +817,7 @@ static void cmd_windows(TdReply *rep)
         NlFrontWin *w = &g_wins.win[i];
         n = append_field(g_body, kListCap, n, w->app);
         n = append_str(g_body, kListCap, n, "\t");
-        n = append_field(g_body, kListCap, n, w->title);
+        n = append_raw(g_body, kListCap, n, w->title);
         n = append_str(g_body, kListCap, n, "\t");
         td_fmt_i(w->left, line, (int)sizeof line);
         n = append_str(g_body, kListCap, n, line);
@@ -819,7 +861,7 @@ static void cmd_front_window(TdReply *rep)
     {
         char title[128];
         int ti = 0;
-        const char *s = w->title[0] ? w->title : "?";
+        const char *s = w->title;
         while (*s && ti + 1 < (int)sizeof title) {
             char c = *s++;
             if (c == '\t' || c == '\r' || c == '\n') c = ' ';
@@ -873,8 +915,10 @@ static int click_at(TdReply *rep, int x, int y, int n, const char *what)
     if (nl_crsr_present()) {
         int err;
         note_input();
+        g_hit = classify_point(x, y);
         err = nl_crsr_click(x, y, n, yield_cb, NULL);
         if (err == 0) {
+            after_point(x, y);
             td_reply_ok(rep, what);
             report_drops(rep);
             return 0;
@@ -888,12 +932,15 @@ static int click_at(TdReply *rep, int x, int y, int n, const char *what)
     }
     if (need_input(rep, n * 2)) return -1;
     note_input();
+    g_hit = classify_point(x, y);
+    note_posted();
     when = (long)TickCount();
     for (i = 0; i < n; i++) {
         td_input_post(mouseDown, 0, when, y, x, 0, TD_TO_FRONT);
         td_input_post(mouseUp, 0, when, y, x, TD_MOD_BTN, TD_TO_FRONT);
     }
     if (wait_posted(rep)) return -1;
+    after_point(x, y);
     td_reply_ok(rep, what);
     report_drops(rep);
     return 0;
@@ -985,6 +1032,7 @@ static void cmd_key(const Td1View *req, TdReply *rep)
     td_key_extra(&ch, &mods, extra);
     if (need_input(rep, 2)) return;
     note_input();
+    note_posted();
     msg = key_message(code, ch);
     when = (long)TickCount();
     td_input_post(keyDown, msg, when, 0, 0, mods, TD_TO_FRONT);
@@ -1024,6 +1072,7 @@ static void cmd_type(const Td1View *req, TdReply *rep, const char *what)
     }
     if (need_input(rep, n * 2)) return;
     note_input();
+    note_posted();
     when = (long)TickCount();
     for (i = 0; i < n; i++) {
         long msg = key_message(code[i], ch[i]);
@@ -1152,7 +1201,7 @@ static void cmd_screen_sig(TdReply *rep)
     int h = 0;
     int depth = 0;
     int step = 0;
-    if (td_screen_sig(sig, &w, &h, &depth, &step) != 0) {
+    if (td_screen_sample(0, sig, &w, &h, &depth, &step) != 0) {
         td_reply_err(rep, TD1_ERR_UNAVAIL, "no screen");
         return;
     }
@@ -1160,18 +1209,65 @@ static void cmd_screen_sig(TdReply *rep)
     sig_keys(rep, sig, w, h, depth, step);
 }
 
+/* CaretTime is about 30 ticks. A value under 8 is the unset low-memory
+   word, so use 30. A longer blink is clamped so a small edit is not
+   held for more than a second and a half. */
+static long caret_limit(void)
+{
+    long t = LMGetCaretTime();
+    if (t < 8) return 30;
+    if (t > 90) return 90;
+    return t;
+}
+
+/* Slot 0 is the reference grid and slot 1 is the sample just taken.
+   1 when that pair is a real change. A small difference that keeps a
+   new signature for one caret period is an edit. A moving cursor
+   changes the signature and the timer starts again. Without a reference
+   grid the hash difference is not known caret noise, so it is real. */
+static int noise_changed(int have_base, int *pending, char *pending_sig,
+                         unsigned long *pending_at, const char *now)
+{
+    int kind;
+    if (!have_base) return 1;
+    kind = td_screen_kind(0, 1);
+    if (kind < 0 || kind == 2) return 1;
+    if (kind == 0) {
+        *pending = 0;
+        return 0;
+    }
+    if (!*pending || strcmp(now, pending_sig) != 0) {
+        memcpy(pending_sig, now, 9);
+        *pending = 1;
+        *pending_at = TickCount();
+        return 0;
+    }
+    if ((long)(TickCount() - *pending_at) >= caret_limit()) return 1;
+    return 0;
+}
+
 /* Samples, then yields, until the signature differs or the tick budget ends.
-   td_app_yield polls MacTCP and delivers queued input between samples. */
+   td_app_yield polls MacTCP and delivers queued input between samples.
+   NOISE 1, the default, ignores a change that fits in a 16-by-32
+   source-pixel box until it holds still for one caret period. NOISE 0
+   reports the first hash change. A supplied SIG uses the grid kept by
+   screen_sig or by the previous wait. If that grid is gone and the hash
+   differs, the change is reported at once. */
 static void cmd_wait_screen(const Td1View *req, TdReply *rep)
 {
     const char *tkey = td_view_key(req, "TIMEOUT");
     const char *skey = td_view_key(req, "SIG");
+    const char *nkey = td_view_key(req, "NOISE");
     const char *sig = NULL;
     char norm[9];
     char base[9];
     char now[9];
+    char pending_sig[9];
     int timeout = 5;
+    int noise = 1;
     int given = 0;
+    int have_base = 0;
+    int pending = 0;
     int changed = 0;
     int spins = 0;
     int w = 0;
@@ -1179,6 +1275,7 @@ static void cmd_wait_screen(const Td1View *req, TdReply *rep)
     int depth = 0;
     int step = 0;
     unsigned long start;
+    unsigned long pending_at = 0;
     long limit;
     if (!req) return;
     if (req->nargs > 2) {
@@ -1195,6 +1292,10 @@ static void cmd_wait_screen(const Td1View *req, TdReply *rep)
         return;
     }
     if (skey) sig = skey;
+    if (nkey && (parse_int(nkey, &noise) || (noise != 0 && noise != 1))) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "wait_for_screen_change");
+        return;
+    }
     if (timeout < 0) {
         td_reply_err(rep, TD1_ERR_SYNTAX, "wait_for_screen_change");
         return;
@@ -1211,27 +1312,51 @@ static void cmd_wait_screen(const Td1View *req, TdReply *rep)
     start = TickCount();
     limit = (long)timeout * 60L;
     now[0] = 0;
+    pending_sig[0] = 0;
+    if (noise && !given) {
+        td_screen_forget(0);
+        td_screen_forget(1);
+    } else if (noise && given) {
+        int slot = td_screen_match(base);
+        if (slot == 1) (void)td_screen_copy(0, 1);
+        if (slot < 0) td_screen_forget(0);
+        td_screen_forget(1);
+        if (td_screen_match(base) == 0) have_base = 1;
+    }
     if (!given) {
-        if (td_screen_sig(base, &w, &h, &depth, &step) != 0) {
+        int rc = noise ? td_screen_sample(0, base, &w, &h, &depth, &step)
+                       : td_screen_sig(base, &w, &h, &depth, &step);
+        if (rc != 0) {
             td_reply_err(rep, TD1_ERR_UNAVAIL, "no screen");
             return;
         }
+        have_base = 1;
         memcpy(now, base, 9);
         if (timeout == 0) {
             td_reply_ok(rep, "wait_for_screen_change");
             key_i(rep, "CHANGED", 0);
             sig_keys(rep, base, w, h, depth, step);
             key_i(rep, "TIMEOUT", timeout);
+            key_i(rep, "NOISE", noise);
             return;
         }
     }
     while (spins++ < 8000) {
         if (given) {
-            if (td_screen_sig(now, &w, &h, &depth, &step) != 0) {
+            int rc = noise ? td_screen_sample(1, now, &w, &h, &depth, &step)
+                           : td_screen_sig(now, &w, &h, &depth, &step);
+            if (rc != 0) {
                 td_reply_err(rep, TD1_ERR_UNAVAIL, "no screen");
                 return;
             }
-            if (strcmp(now, base) != 0) {
+            if (strcmp(now, base) == 0) {
+                pending = 0;
+                if (noise) {
+                    (void)td_screen_copy(0, 1);
+                    have_base = 1;
+                }
+            } else if (!noise ||
+                       noise_changed(have_base, &pending, pending_sig, &pending_at, now)) {
                 changed = 1;
                 break;
             }
@@ -1245,6 +1370,7 @@ static void cmd_wait_screen(const Td1View *req, TdReply *rep)
     key_i(rep, "CHANGED", changed);
     sig_keys(rep, now, w, h, depth, step);
     key_i(rep, "TIMEOUT", timeout);
+    key_i(rep, "NOISE", noise);
 }
 
 static void fill_machine(TdReply *rep)
@@ -1404,6 +1530,21 @@ static void key_text(TdReply *rep, const char *key, const char *s)
     td_reply_key(rep, key, buf[0] ? buf : "?");
 }
 
+/* An alert has no title. An empty title stays empty. */
+static void key_title(TdReply *rep, const char *s)
+{
+    char buf[TD1_VAL_LEN];
+    int i = 0;
+    if (!s) s = "";
+    while (*s && i + 1 < (int)sizeof buf) {
+        char c = *s++;
+        if (c == '\t' || c == '\r' || c == '\n') c = ' ';
+        buf[i++] = c;
+    }
+    buf[i] = 0;
+    td_reply_key(rep, "TITLE", buf);
+}
+
 static void mark_text(char mark, int submenu, char *dst, int cap)
 {
     unsigned char m;
@@ -1432,8 +1573,10 @@ static void cmd_out(char cmd, char *dst, int cap)
 
 static void cmd_front_state(TdReply *rep)
 {
+    ProcessSerialNumber ignored;
     NlUiState st;
     int rc;
+    if (nl_process_mgr()) (void)read_front(&ignored);
     rc = nl_ui_state(&st, yield_cb, NULL);
     if (rc != 0) {
         td_reply_err(rep, TD1_ERR_UNAVAIL, "no sample");
@@ -1445,7 +1588,7 @@ static void cmd_front_state(TdReply *rep)
         td_reply_key(rep, "NONE", "1");
         return;
     }
-    key_text(rep, "TITLE", st.title);
+    key_title(rep, st.title);
     key_i(rep, "LEFT", st.left);
     key_i(rep, "TOP", st.top);
     key_i(rep, "RIGHT", st.right);
@@ -1631,6 +1774,7 @@ static int post_shortcut(TdReply *rep, unsigned char cmd)
     mods |= TD_MOD_CMD;
     if (need_input(rep, 2)) return -2;
     note_input();
+    note_posted();
     msg = key_message(code, ch);
     when = (long)TickCount();
     td_input_post(keyDown, msg, when, 0, 0, mods, TD_TO_FRONT);
@@ -1670,6 +1814,7 @@ static void select_mouse(TdReply *rep, int mx, int my, int ix, int iy)
         return;
     }
     note_input();
+    note_posted();
     td_input_post(mouseDown, 0, (long)TickCount(), my, mx, 0, TD_TO_FRONT | TD_HOLD);
     if (wait_posted(rep)) {
         nl_ui_track_finish(yield_cb, NULL);
@@ -1773,7 +1918,7 @@ static void rows_body(TdReply *rep, const char *what, int dialog)
     td_reply_ok(rep, what);
     key_i(rep, "COUNT", g_ui.rows.count);
     td_reply_key(rep, "APP", g_ui.rows.app[0] ? g_ui.rows.app : "?");
-    key_text(rep, "TITLE", g_ui.rows.title);
+    key_title(rep, g_ui.rows.title);
     key_i(rep, "TRUNC", g_ui.rows.trunc ? 1 : 0);
     rep->body = g_body;
     rep->body_len = n;
@@ -1908,7 +2053,7 @@ static void cmd_wait_dialog(const Td1View *req, TdReply *rep)
     key_i(rep, "TIMEOUT", timeout);
     if (found) {
         td_reply_key(rep, "APP", st.app[0] ? st.app : "?");
-        key_text(rep, "TITLE", st.title);
+        key_title(rep, st.title);
         key_i(rep, "KIND", st.kind);
     }
 }
@@ -1946,8 +2091,10 @@ static void cmd_mouse_drag(const Td1View *req, TdReply *rep)
     }
     if (nl_crsr_present()) {
         note_input();
+        g_hit = classify_point(x1, y1);
         err = nl_crsr_drag_steps(x1, y1, x2, y2, steps, yield_cb, NULL);
         if (err == 0) {
+            after_point(x1, y1);
             td_reply_ok(rep, "mouse_drag");
             td_reply_key(rep, "VIA", "crsr");
             key_i(rep, "STEPS", steps);
@@ -1972,6 +2119,8 @@ static void cmd_mouse_drag(const Td1View *req, TdReply *rep)
         return;
     }
     note_input();
+    g_hit = classify_point(x1, y1);
+    note_posted();
     if (td_input_post(mouseDown, 0, (long)TickCount(), y1, x1, 0, TD_TO_FRONT | TD_HOLD) != 0) {
         nl_ui_drag_finish(yield_cb, NULL);
         td_reply_err(rep, TD1_ERR_TOOBIG, "mouse_drag");
@@ -1994,6 +2143,7 @@ static void cmd_mouse_drag(const Td1View *req, TdReply *rep)
         return;
     }
     if (wait_posted(rep)) return;
+    after_point(x1, y1);
     td_reply_ok(rep, "mouse_drag");
     td_reply_key(rep, "VIA", "filter");
     key_i(rep, "STEPS", steps);
@@ -2245,6 +2395,142 @@ static int wait_front(ProcessSerialNumber *psn)
         td_app_yield();
         yields++;
     }
+}
+
+static void adopt_self(ProcessSerialNumber *self)
+{
+    if (!may_take_front()) {
+        g_dirty = 0;
+        return;
+    }
+    if (!front_is(self) && SetFrontProcess(self) == noErr)
+        (void)wait_front(self);
+    g_dirty = 0;
+}
+
+static int win_has(const NlFrontWin *w, int x, int y)
+{
+    return w && (long)x >= (long)w->left && (long)x < (long)w->right &&
+           (long)y >= (long)w->top && (long)y < (long)w->bottom;
+}
+
+static int app_is(const char *app, const char *self)
+{
+    return app && self && app[0] && strcmp(app, self) == 0;
+}
+
+static int self_app(char *dst, int cap)
+{
+    ProcessSerialNumber self;
+    ProcessInfoRec info;
+    Str255 name;
+    FSSpec spec;
+    int n;
+    int i;
+    if (!dst || cap < 2) return -1;
+    dst[0] = 0;
+    if (GetCurrentProcess(&self) != noErr) return -1;
+    prep_pinfo(&info, name, &spec);
+    if (GetProcessInformation(&self, &info) != noErr) return -1;
+    n = name[0];
+    if (n <= 0) {
+        dst[0] = '?';
+        dst[1] = 0;
+        return 0;
+    }
+    if (n >= cap) n = cap - 1;
+    for (i = 0; i < n; i++) dst[i] = (char)name[1 + i];
+    dst[n] = 0;
+    return 0;
+}
+
+/* Recorded before the click. The front application's windows sit above
+   every other process, and the first hit in that list is the top one.
+   FindWindow cannot see a covering window, so it only decides between
+   the desktop and "maybe ours" when the front layer misses the point. */
+static int classify_point(int x, int y)
+{
+    char self[32];
+    int i;
+    int saw_self = 0;
+    int saw_other = 0;
+    if (!nl_process_mgr()) return kHitSelf;
+    if (self_app(self, (int)sizeof self)) return kHitUnknown;
+    if (nl_front_windows_scope(&g_wins, NL_FRONT_ONLY, yield_cb, NULL) != 0)
+        return kHitUnknown;
+    for (i = 0; i < g_wins.count; i++) {
+        NlFrontWin *w = &g_wins.win[i];
+        /* A front-only sample is that process, front window first. */
+        if (g_wins.scope != NL_FRONT_ONLY && !app_is(w->app, g_wins.front_app))
+            continue;
+        if (!win_has(w, x, y)) continue;
+        return app_is(w->app, self) ? kHitSelf : kHitFrontOther;
+    }
+    if (!td_app_owns_point(x, y)) return kHitDesk;
+    if (nl_front_windows(&g_wins, yield_cb, NULL) != 0) return kHitUnknown;
+    for (i = 0; i < g_wins.count; i++) {
+        NlFrontWin *w = &g_wins.win[i];
+        if (!win_has(w, x, y)) continue;
+        if (app_is(w->app, self)) saw_self = 1;
+        else saw_other = 1;
+    }
+    if (saw_other) return kHitBack;
+    if (saw_self && !g_wins.partial) return kHitSelf;
+    return kHitUnknown;
+}
+
+/* A cursor click does not post an event, and GetFrontProcess can keep
+   the previous application after our own window has come forward. Wake
+   that process so a real switch can win, then adopt Trapdoor only when
+   the pre-click sample says the topmost window was ours. A click in
+   another application's window or on the desktop never calls
+   SetFrontProcess. */
+static void after_point(int x, int y)
+{
+    ProcessSerialNumber self;
+    ProcessSerialNumber now;
+    unsigned long start;
+    int yields = 0;
+    int we_were_front = 0;
+    (void)x;
+    (void)y;
+    if (!g_dirty || !nl_process_mgr()) return;
+    if (GetCurrentProcess(&self) != noErr) return;
+    if (g_have_before && psn_eq(&g_before, &self))
+        we_were_front = 1;
+    if (g_hit == kHitFrontOther) {
+        g_dirty = 0;
+        return;
+    }
+    start = TickCount();
+    while (yields < 80 && (long)(TickCount() - start) < 90L) {
+        if (g_have_before)
+            (void)WakeUpProcess(&g_before);
+        td_app_yield();
+        yields++;
+        if (g_have_before && GetFrontProcess(&now) == noErr && !psn_eq(&now, &g_before)) {
+            g_dirty = 0;
+            return;
+        }
+        if (g_hit != kHitSelf || we_were_front) continue;
+        if (td_app_hilited()) {
+            adopt_self(&self);
+            return;
+        }
+        if ((long)(TickCount() - start) >= 20L) {
+            adopt_self(&self);
+            return;
+        }
+    }
+    if (g_have_before && GetFrontProcess(&now) == noErr && !psn_eq(&now, &g_before)) {
+        g_dirty = 0;
+        return;
+    }
+    if (g_hit == kHitSelf && !we_were_front) {
+        adopt_self(&self);
+        return;
+    }
+    g_dirty = 0;
 }
 
 static int take_proc_name(const Td1View *req, char *dst, int cap)
@@ -2741,7 +3027,7 @@ static void cmd_wait_window(const Td1View *req, TdReply *rep)
     if (found) {
         NlFrontWin *w = &g_wins.win[hit];
         key_text(rep, "APP", w->app);
-        key_text(rep, "TITLE", w->title);
+        key_title(rep, w->title);
         key_i(rep, "LEFT", w->left);
         key_i(rep, "TOP", w->top);
         key_i(rep, "RIGHT", w->right);
