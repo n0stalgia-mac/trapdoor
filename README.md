@@ -47,7 +47,7 @@ Headers are at most 1 KB, not counting a `LEN` body.
 
 ## Commands
 
-`ping`, `caps`, `about`, `status`, `ls`, `vols`, `launch`, `apps`, `front`, `windows`, `front_window`, `front_state`, `menus`, `menu_items`, `menu_select`, `dialog_text`, `controls`, `click_control`, `click`, `move`, `mouse_drag`, `key`, `type`, `type_text`, `get_clipboard`, `set_clipboard`, `screenshot`, `screen_sig`, `wait_for_screen_change`, `wait_for_dialog`, `bye`.
+`ping`, `caps`, `about`, `status`, `ls`, `vols`, `launch`, `apps`, `activate_app`, `open_document`, `quit_app`, `send_appleevent`, `front`, `windows`, `front_window`, `front_state`, `menus`, `menu_items`, `menu_select`, `dialog_text`, `controls`, `click_control`, `click`, `move`, `mouse_drag`, `key`, `type`, `type_text`, `get_clipboard`, `set_clipboard`, `screenshot`, `screen_sig`, `wait_for_screen_change`, `wait_for_dialog`, `wait_for_process`, `wait_for_window`, `bye`.
 
 `launch` uses `LaunchApplication` and needs a file path (`"HD:Text:SimpleText"`). `click x y` takes an optional repeat count. `key` takes a name (`return`, `left`, `a`, `shift`) and optional modifier words after it. `type` and `type_text` take quoted text. `bye` closes this connection. In reverse mode the agent dials again.
 
@@ -157,6 +157,65 @@ wait_for_dialog TIMEOUT=5
 ```
 
 The timeout is seconds, default 5, capped at 60. Zero polls once. The reply is `OK` with `FOUND` and `CHANGED` set to the same `1` or `0`, plus `TIMEOUT`. When one is found, also `APP`, `TITLE`, and `KIND`.
+
+`activate_app`, `open_document`, `quit_app`, `send_appleevent`, and `wait_for_process` need the Process Manager. On System 6 they return `1008` `no process` and do not call that trap. `open_document` and `quit_app` and `send_appleevent` also need the Apple Event Manager (`1008` `no events`). `wait_for_window` works on System 6: there is one application, and both scopes read it.
+
+`activate_app <name>` brings a running application to the front with `SetFrontProcess`. Further words are joined, so `activate_app Simple Text` is one name. The name is at most 31 characters. A longer name, or no name, is `1001`. The name is matched as described below. If that process is already front, the reply is immediate. Otherwise the agent waits until `GetFrontProcess` names it, or about 120 ticks, or 80 yields, whichever comes first. The reply is `OK` with `APP` set to the process name the system reports. `1008` `no sync` if it does not become front. Not running is `-600` `not running`. A `SetFrontProcess` error is that OSErr.
+
+```
+activate_app SimpleText
+activate_app Simple Text
+```
+
+`activate_app`, `quit_app`, `wait_for_process`, and `send_appleevent` by name share one match. The process name is the name `apps` reports. Comparison is case-insensitive. An exact process name wins, and the first exact name is kept. Otherwise a process matches when the query is a prefix of its process name, so `SimpleText` matches `SimpleText v1.1.1`. When the application file name differs from the process name, the query may also equal that file name or be a prefix of it. One such process is accepted. Two or more is `1001` `ambiguous`. The walk stops at 64 processes. `APP` is the process name from that walk. A signature lookup is exact and is a separate path.
+
+`open_document <document path> [application path]` opens one file. One argument, or two. Quote a path that contains a space. The words are not joined. A directory is `-43`. A missing file is the OSErr from the path walk.
+
+```
+open_document "HD:Documents:Read Me"
+open_document "HD:Documents:Read Me" "HD:Applications:SimpleText"
+```
+
+With no application path, the document is sent to the Finder (`odoc` Apple event): signature `MACS`, or else the process named Finder. `VIA` is `event`. `APP` is that process name. If the Finder is not running, the reply is `1008` `no finder`.
+
+With an application path, the file must be type `APPL` or the reply is `-50` `not app`. If that application is already running (same file, or the same creator and file name), it receives `odoc` and `VIA` is `event`. Otherwise the application is launched with the document and `VIA` is `launch`. `APP` is then the application file name. If launch fails and the returned process is that application, the document is sent with `odoc` and the launch error is dropped. `APP` is the process name in that case. The reply does not wait for a window. An alias file is opened as itself. The Alias Manager is required to name the document (`1008` `no alias`). A launch parameter block over 4 KiB is `1006`.
+
+`quit_app <name>` sends the Finder quit event (`aevt` / `quit`) to a running application. The name is joined and matched the same way as `activate_app`, at most 31 characters. `OK` means the event was sent. It does not mean the process has exited. A save dialog can stay up. `APP` is the process name. Not running is `-600` `not running`. An ambiguous name is `1001` `ambiguous`.
+
+```
+quit_app SimpleText
+```
+
+`send_appleevent <class> <id> <name>` sends an Apple event with no direct object. `class` and `id` are four-character codes. The rest of the line is the process name, joined, at most 31 characters, and matched the same way as `activate_app`. `send_appleevent <class> <id> SIG=<four characters>` targets the creator signature. A signature is exact. A name and `SIG` together are `1001`. A code that is not exactly four bytes is `1001`. The reply keys are `CLASS`, `ID`, and `APP` (the process name). There is no `LEN` key. `OK` means the event was accepted for delivery (`kAENoReply`). Open a document with `open_document`, not with this command. An ambiguous name is `1001` `ambiguous`.
+
+```
+send_appleevent aevt quit SimpleText
+send_appleevent aevt oapp SIG=ttxt
+```
+
+`wait_for_process <name> [seconds]` waits, yielding through `td_app_yield`, until a process with that name is running. The name is joined. It is at most 31 characters (`1001` when it is longer or empty, including when waiting until it is gone). The timeout is seconds, default 5, capped at 60. Zero polls once.
+
+```
+wait_for_process SimpleText
+wait_for_process SimpleText 5
+wait_for_process SimpleText TIMEOUT=5
+wait_for_process SimpleText 5 GONE=1
+wait_for_process "App 2" TIMEOUT=5
+```
+
+`GONE 1`, or `STATE gone`, or `STATE exited`, waits until no process still has that name. `GONE 0` and `STATE running` wait until one is running, which is the default. `GONE` and `STATE` must agree or the reply is `1001`. When `TIMEOUT` is set, a trailing number is part of the name. When it is not, and the last word is all digits, that word is the timeout. `wait_for_process App 2` is the name App and a timeout of 2 seconds. Use `TIMEOUT=` when the name itself ends with a number.
+
+The reply is `OK` with `FOUND` (`1` when the wait succeeded, `0` on timeout), `TIMEOUT`, and `STATE` (`running` or `gone`, whichever was seen). `APP` is included when a match is running, and it is the process name `apps` reports. The name is matched the same way as `activate_app`. The walk stops at 64 processes. `gone` means none of those processes match. An ambiguous name is `1001` `ambiguous` on the first look, including a gone wait.
+
+`wait_for_window <title> [seconds]` waits until a visible window has that title. The title is exact and case-insensitive. Further words are joined. The timeout is peeled the same way as `wait_for_process`. An empty title is `1001`. A title longer than 127 characters is `1006`. A title of `?` does not match a window whose title is empty (those are shown as `?` by `windows`).
+
+```
+wait_for_window untitled
+wait_for_window "untitled" TIMEOUT=3 SCOPE=front
+wait_for_window "Save As" 5 SCOPE=all
+```
+
+`SCOPE all` (the default) samples every running application. `SCOPE front` samples the front application only. On System 6 both read the one running application. The reply is `OK` with `FOUND`, `TIMEOUT`, and `SCOPE`. It does not send `CHANGED`. When a window is found, also `APP` (the owner, which is not always the front application), `TITLE`, `LEFT`, `TOP`, `RIGHT`, and `BOTTOM`. The first match in the sample is the one reported. When none is found and the last sample skipped a process, `PARTIAL` is `1`. A sample that cannot run is `1008` `no sample`. `SCOPE all` can take a moment, because each look walks every process.
 
 ## Transports
 

@@ -5,6 +5,7 @@
 #include "td_input.h"
 #include "td_keys.h"
 #include "td_shot.h"
+#include "nillib/nl_ae.h"
 #include "nillib/nl_crsr.h"
 #include "nillib/nl_front.h"
 #include "nillib/nl_scrap.h"
@@ -19,6 +20,7 @@
 #include <OSUtils.h>
 #include <Processes.h>
 #include <Quickdraw.h>
+#include <TextUtils.h>
 
 #if TARGET_CPU_68K
 /*
@@ -2040,6 +2042,551 @@ static void cmd_set_clipboard(const Td1View *req, TdReply *rep)
     td_reply_key(rep, "TYPE", n > 0 ? "TEXT" : "NONE");
 }
 
+/* 0 on fit, -1 when the range is empty, -2 when it does not fit.
+   A too-long name is cleared so the caller does not keep a prefix. */
+static int join_range(const Td1View *req, int from, int end, char *dst, int cap)
+{
+    int i;
+    int n = 0;
+    if (!dst || cap < 1) return -1;
+    dst[0] = 0;
+    if (!req || from < 0 || from >= end || end > req->nargs) return -1;
+    for (i = from; i < end; i++) {
+        const char *s = req->args[i];
+        int add = (int)strlen(s);
+        if (i > from) add++;
+        if (n + add >= cap) {
+            dst[0] = 0;
+            return -2;
+        }
+        if (i > from) dst[n++] = ' ';
+        while (*s) dst[n++] = *s++;
+    }
+    dst[n] = 0;
+    if (!dst[0]) return -1;
+    return 0;
+}
+
+static unsigned long os_type(unsigned char a, unsigned char b,
+                             unsigned char c, unsigned char d)
+{
+    return ((unsigned long)a << 24) | ((unsigned long)b << 16) |
+           ((unsigned long)c << 8) | (unsigned long)d;
+}
+
+static int four_code(const char *s, unsigned long *out)
+{
+    int i;
+    unsigned long v = 0;
+    if (!s || !out) return -1;
+    for (i = 0; i < 4; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == 0) return -1;
+        v = (v << 8) | (unsigned long)c;
+    }
+    if (s[4] != 0) return -1;
+    *out = v;
+    return 0;
+}
+
+/* Case-insensitive, diacritic-sensitive. An empty string matches nothing,
+   so a title of "?" does not match a window whose title is empty. */
+static int cstr_eq(const char *a, const char *b, int max)
+{
+    unsigned char pa[128];
+    unsigned char pb[128];
+    int i;
+    if (!a || !b || max < 1 || max > 127) return 0;
+    if (!a[0] || !b[0]) return 0;
+    for (i = 0; a[i] && i < max; i++) pa[1 + i] = (unsigned char)a[i];
+    if (a[i]) return 0;
+    pa[0] = (unsigned char)i;
+    for (i = 0; b[i] && i < max; i++) pb[1 + i] = (unsigned char)b[i];
+    if (b[i]) return 0;
+    pb[0] = (unsigned char)i;
+    return EqualString(pa, pb, 0, 1) ? 1 : 0;
+}
+
+static void fail_ae(TdReply *rep, int err, const char *what)
+{
+    if (err == NL_AE_NO_PROCESS)
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "no process");
+    else if (err == NL_AE_NO_EVENTS)
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "no events");
+    else if (err == NL_AE_NO_ALIAS)
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "no alias");
+    else if (err == NL_AE_TOO_BIG)
+        td_reply_err(rep, TD1_ERR_TOOBIG, what);
+    else if (err == NL_AE_AMBIGUOUS)
+        td_reply_err(rep, TD1_ERR_SYNTAX, "ambiguous");
+    else if (err == procNotFound)
+        td_reply_err(rep, procNotFound, "not running");
+    else
+        reply_os(rep, err, what);
+}
+
+static int spec_of(const char *path, FSSpec *spec)
+{
+    short vref = 0;
+    long dir = kRoot;
+    int is_dir = 1;
+    Str63 file;
+    int err = resolve(path, &vref, &dir, &is_dir, file);
+    if (err) return err;
+    if (is_dir || file[0] == 0) return fnfErr;
+    memset(spec, 0, sizeof *spec);
+    spec->vRefNum = vref;
+    spec->parID = dir;
+    memcpy(spec->name, file, (size_t)file[0] + 1);
+    return 0;
+}
+
+static void spec_name(const FSSpec *spec, char *dst, int cap)
+{
+    int n;
+    int i;
+    if (!dst || cap < 1) return;
+    dst[0] = 0;
+    if (!spec) return;
+    n = spec->name[0];
+    if (n >= cap) n = cap - 1;
+    for (i = 0; i < n; i++) dst[i] = (char)spec->name[1 + i];
+    dst[n] = 0;
+}
+
+static int front_is(ProcessSerialNumber *psn)
+{
+    ProcessSerialNumber now;
+    Boolean same = 0;
+    if (!psn) return 0;
+    if (GetFrontProcess(&now) != noErr) return 0;
+    if (SameProcess(&now, psn, &same) != noErr) return 0;
+    return same ? 1 : 0;
+}
+
+/* SetFrontProcess can return before the process is actually front. */
+static int wait_front(ProcessSerialNumber *psn)
+{
+    unsigned long start = TickCount();
+    int yields = 0;
+    for (;;) {
+        if (front_is(psn)) return 1;
+        if (yields >= 80) return 0;
+        if ((long)(TickCount() - start) >= 120L) return 0;
+        td_app_yield();
+        yields++;
+    }
+}
+
+static int take_proc_name(const Td1View *req, char *dst, int cap)
+{
+    if (!req || req->nargs < 1) return -1;
+    if (join_range(req, 0, req->nargs, dst, cap)) return -1;
+    return 0;
+}
+
+static void cmd_activate_app(const Td1View *req, TdReply *rep)
+{
+    char want[32];
+    char app[32];
+    ProcessSerialNumber psn;
+    int err;
+    OSErr oerr;
+    if (take_proc_name(req, want, (int)sizeof want)) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "activate_app");
+        return;
+    }
+    err = nl_proc_find_name(want, &psn, app, (int)sizeof app);
+    if (err) {
+        fail_ae(rep, err, "activate_app");
+        return;
+    }
+    if (!front_is(&psn)) {
+        oerr = SetFrontProcess(&psn);
+        if (oerr != noErr) {
+            reply_os(rep, oerr, "activate_app");
+            return;
+        }
+        if (!wait_front(&psn)) {
+            td_reply_err(rep, TD1_ERR_UNAVAIL, "no sync");
+            return;
+        }
+    }
+    g_dirty = 0;
+    td_reply_ok(rep, "activate_app");
+    key_text(rep, "APP", app);
+}
+
+static void open_ok(TdReply *rep, const char *via, const char *app)
+{
+    td_reply_ok(rep, "open_document");
+    td_reply_key(rep, "VIA", via);
+    key_text(rep, "APP", app);
+}
+
+static void cmd_open_document(const Td1View *req, TdReply *rep)
+{
+    FSSpec doc;
+    FSSpec app;
+    ProcessSerialNumber psn;
+    FInfo info;
+    char name[32];
+    int err;
+    OSErr oerr;
+    if (!req || (req->nargs != 1 && req->nargs != 2)) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "open_document");
+        return;
+    }
+    err = spec_of(req->args[0], &doc);
+    if (err) {
+        reply_os(rep, err, "open_document");
+        return;
+    }
+    if (req->nargs == 2) {
+        err = spec_of(req->args[1], &app);
+        if (err) {
+            reply_os(rep, err, "open_document");
+            return;
+        }
+    }
+    if (!nl_process_mgr()) {
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "no process");
+        return;
+    }
+    if (!nl_ae_present()) {
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "no events");
+        return;
+    }
+    if (req->nargs == 1) {
+        err = nl_proc_find(1, NULL, os_type('M', 'A', 'C', 'S'), &psn,
+                           name, (int)sizeof name);
+        if (err == procNotFound)
+            err = nl_proc_find(0, "Finder", 0, &psn, name, (int)sizeof name);
+        if (err == procNotFound) {
+            td_reply_err(rep, TD1_ERR_UNAVAIL, "no finder");
+            return;
+        }
+        if (err) {
+            fail_ae(rep, err, "open_document");
+            return;
+        }
+        err = nl_ae_open_doc(&psn, &doc);
+        if (err) {
+            fail_ae(rep, err, "open_document");
+            return;
+        }
+        open_ok(rep, "event", name);
+        return;
+    }
+    oerr = FSpGetFInfo(&app, &info);
+    if (oerr != noErr) {
+        reply_os(rep, oerr, "open_document");
+        return;
+    }
+    if ((unsigned long)info.fdType != os_type('A', 'P', 'P', 'L')) {
+        td_reply_err(rep, paramErr, "not app");
+        return;
+    }
+    err = nl_proc_find_app(&app, &psn, name, (int)sizeof name);
+    if (err == 0) {
+        err = nl_ae_open_doc(&psn, &doc);
+        if (err) {
+            fail_ae(rep, err, "open_document");
+            return;
+        }
+        open_ok(rep, "event", name);
+        return;
+    }
+    if (err != procNotFound) {
+        fail_ae(rep, err, "open_document");
+        return;
+    }
+    err = nl_ae_launch_doc(&app, &doc, &psn);
+    if (err == 0) {
+        spec_name(&app, name, (int)sizeof name);
+        open_ok(rep, "launch", name);
+        return;
+    }
+    /* Already running, past the 64-process walk: the launch PSN still names it. */
+    if (nl_proc_same_app(&psn, &app, name, (int)sizeof name) == 0 &&
+        nl_ae_open_doc(&psn, &doc) == 0) {
+        open_ok(rep, "event", name);
+        return;
+    }
+    fail_ae(rep, err, "open_document");
+}
+
+static void cmd_quit_app(const Td1View *req, TdReply *rep)
+{
+    char want[32];
+    char app[32];
+    ProcessSerialNumber psn;
+    int err;
+    if (take_proc_name(req, want, (int)sizeof want)) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "quit_app");
+        return;
+    }
+    err = nl_proc_find_name(want, &psn, app, (int)sizeof app);
+    if (err) {
+        fail_ae(rep, err, "quit_app");
+        return;
+    }
+    err = nl_ae_send(&psn, os_type('a', 'e', 'v', 't'), os_type('q', 'u', 'i', 't'));
+    if (err) {
+        fail_ae(rep, err, "quit_app");
+        return;
+    }
+    td_reply_ok(rep, "quit_app");
+    key_text(rep, "APP", app);
+}
+
+static void cmd_send_appleevent(const Td1View *req, TdReply *rep)
+{
+    const char *sig;
+    char want[32];
+    char app[32];
+    ProcessSerialNumber psn;
+    unsigned long cls = 0;
+    unsigned long id = 0;
+    unsigned long signature = 0;
+    int err;
+    if (!req || req->nargs < 2 ||
+        four_code(req->args[0], &cls) || four_code(req->args[1], &id)) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "send_appleevent");
+        return;
+    }
+    sig = td_view_key(req, "SIG");
+    if (sig) {
+        if (req->nargs != 2 || four_code(sig, &signature)) {
+            td_reply_err(rep, TD1_ERR_SYNTAX, "send_appleevent");
+            return;
+        }
+        err = nl_proc_find(1, NULL, signature, &psn, app, (int)sizeof app);
+    } else {
+        if (join_range(req, 2, req->nargs, want, (int)sizeof want)) {
+            td_reply_err(rep, TD1_ERR_SYNTAX, "send_appleevent");
+            return;
+        }
+        err = nl_proc_find_name(want, &psn, app, (int)sizeof app);
+    }
+    if (err) {
+        fail_ae(rep, err, "send_appleevent");
+        return;
+    }
+    err = nl_ae_send(&psn, cls, id);
+    if (err) {
+        fail_ae(rep, err, "send_appleevent");
+        return;
+    }
+    td_reply_ok(rep, "send_appleevent");
+    key_text(rep, "CLASS", req->args[0]);
+    key_text(rep, "ID", req->args[1]);
+    key_text(rep, "APP", app);
+}
+
+/* TIMEOUT= wins. Otherwise a trailing all-digit word is the timeout.
+   Default 5 seconds, capped at 60. Zero polls once. */
+static int take_timeout(const Td1View *req, int *nkeep, int *timeout)
+{
+    const char *tkey;
+    int t = 5;
+    int n;
+    int keyed = 0;
+    if (!req || !nkeep || !timeout) return -1;
+    n = req->nargs;
+    tkey = td_view_key(req, "TIMEOUT");
+    if (tkey) {
+        if (parse_int(tkey, &t)) return -1;
+        keyed = 1;
+    }
+    if (!keyed && n >= 2 && pure_int(req->args[n - 1], &t) == 0) n--;
+    if (t < 0) return -1;
+    if (t > 60) t = 60;
+    *nkeep = n;
+    *timeout = t;
+    return 0;
+}
+
+/* GONE 1, or STATE gone / exited, waits until no match remains.
+   The two keys must agree. Default is to wait until it is running. */
+static int take_gone(const Td1View *req, int *gone)
+{
+    const char *gk = td_view_key(req, "GONE");
+    const char *sk = td_view_key(req, "STATE");
+    int g = 0;
+    int sg = 0;
+    int have_g = 0;
+    int have_s = 0;
+    if (gk) {
+        if (parse_int(gk, &g) || (g != 0 && g != 1)) return -1;
+        have_g = 1;
+    }
+    if (sk) {
+        if (fold_eq(sk, "running")) sg = 0;
+        else if (fold_eq(sk, "gone") || fold_eq(sk, "exited")) sg = 1;
+        else return -1;
+        have_s = 1;
+    }
+    if (have_g && have_s && g != sg) return -1;
+    if (have_g) *gone = g;
+    else if (have_s) *gone = sg;
+    else *gone = 0;
+    return 0;
+}
+
+static int take_scope(const Td1View *req, int *front_only)
+{
+    const char *s = td_view_key(req, "SCOPE");
+    if (!front_only) return -1;
+    if (!s || fold_eq(s, "all")) {
+        *front_only = 0;
+        return 0;
+    }
+    if (fold_eq(s, "front")) {
+        *front_only = 1;
+        return 0;
+    }
+    return -1;
+}
+
+static int proc_running(const char *name, char *app, int app_cap, int *running)
+{
+    ProcessSerialNumber psn;
+    int err = nl_proc_find_name(name, &psn, app, app_cap);
+    if (err == 0) {
+        *running = 1;
+        return 0;
+    }
+    if (err == procNotFound) {
+        *running = 0;
+        if (app && app_cap > 0) app[0] = 0;
+        return 0;
+    }
+    return err;
+}
+
+static void cmd_wait_process(const Td1View *req, TdReply *rep)
+{
+    char name[32];
+    char app[32];
+    int nkeep = 0;
+    int timeout = 5;
+    int gone = 0;
+    int running = 0;
+    int found = 0;
+    int spins = 0;
+    int err;
+    unsigned long start;
+    long limit;
+    if (!req || take_timeout(req, &nkeep, &timeout) || take_gone(req, &gone) ||
+        join_range(req, 0, nkeep, name, (int)sizeof name)) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "wait_for_process");
+        return;
+    }
+    if (!nl_process_mgr()) {
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "no process");
+        return;
+    }
+    app[0] = 0;
+    start = TickCount();
+    limit = (long)timeout * 60L;
+    for (;;) {
+        err = proc_running(name, app, (int)sizeof app, &running);
+        if (err) {
+            fail_ae(rep, err, "wait_for_process");
+            return;
+        }
+        if (gone ? !running : running) {
+            found = 1;
+            break;
+        }
+        if (timeout == 0) break;
+        if ((long)(TickCount() - start) >= limit) break;
+        if (spins++ > 8000) break;
+        td_app_yield();
+    }
+    td_reply_ok(rep, "wait_for_process");
+    key_i(rep, "FOUND", found);
+    key_i(rep, "TIMEOUT", timeout);
+    td_reply_key(rep, "STATE", running ? "running" : "gone");
+    if (running) key_text(rep, "APP", app);
+}
+
+static int window_hit(const char *title, int front_only)
+{
+    int i;
+    int n = g_wins.count;
+    if (n > NL_FRONT_MAX) n = NL_FRONT_MAX;
+    for (i = 0; i < n; i++) {
+        NlFrontWin *w = &g_wins.win[i];
+        if (front_only && !cstr_eq(w->app, g_wins.front_app, 31)) continue;
+        if (cstr_eq(w->title, title, 127)) return i;
+    }
+    return -1;
+}
+
+static void cmd_wait_window(const Td1View *req, TdReply *rep)
+{
+    char title[128];
+    int nkeep = 0;
+    int timeout = 5;
+    int front_only = 0;
+    int found = 0;
+    int hit = -1;
+    int spins = 0;
+    int rc;
+    unsigned long start;
+    long limit;
+    if (!req || take_timeout(req, &nkeep, &timeout) || take_scope(req, &front_only)) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "wait_for_window");
+        return;
+    }
+    rc = join_range(req, 0, nkeep, title, (int)sizeof title);
+    if (rc == -2) {
+        td_reply_err(rep, TD1_ERR_TOOBIG, "wait_for_window");
+        return;
+    }
+    if (rc) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "wait_for_window");
+        return;
+    }
+    start = TickCount();
+    limit = (long)timeout * 60L;
+    for (;;) {
+        rc = nl_front_windows_scope(&g_wins,
+                                    front_only ? NL_FRONT_ONLY : NL_FRONT_ALL,
+                                    yield_cb, NULL);
+        if (rc != 0) {
+            td_reply_err(rep, TD1_ERR_UNAVAIL, "no sample");
+            return;
+        }
+        hit = window_hit(title, front_only);
+        if (hit >= 0) {
+            found = 1;
+            break;
+        }
+        if (timeout == 0) break;
+        if ((long)(TickCount() - start) >= limit) break;
+        if (spins++ > 8000) break;
+        td_app_yield();
+    }
+    td_reply_ok(rep, "wait_for_window");
+    key_i(rep, "FOUND", found);
+    key_i(rep, "TIMEOUT", timeout);
+    td_reply_key(rep, "SCOPE", front_only ? "front" : "all");
+    if (found) {
+        NlFrontWin *w = &g_wins.win[hit];
+        key_text(rep, "APP", w->app);
+        key_text(rep, "TITLE", w->title);
+        key_i(rep, "LEFT", w->left);
+        key_i(rep, "TOP", w->top);
+        key_i(rep, "RIGHT", w->right);
+        key_i(rep, "BOTTOM", w->bottom);
+    } else if (g_wins.partial) {
+        td_reply_key(rep, "PARTIAL", "1");
+    }
+}
+
 void td_hello_fill(void *ctx, TdReply *rep)
 {
     TdApp *app = (TdApp *)ctx;
@@ -2117,6 +2664,12 @@ int td_dispatch(void *ctx, const Td1View *req, TdReply *rep)
         else cmd_screen_sig(rep);
     } else if (td_eq(req->cmd, "wait_for_screen_change")) cmd_wait_screen(req, rep);
     else if (td_eq(req->cmd, "wait_for_dialog")) cmd_wait_dialog(req, rep);
+    else if (td_eq(req->cmd, "activate_app")) cmd_activate_app(req, rep);
+    else if (td_eq(req->cmd, "open_document")) cmd_open_document(req, rep);
+    else if (td_eq(req->cmd, "quit_app")) cmd_quit_app(req, rep);
+    else if (td_eq(req->cmd, "send_appleevent")) cmd_send_appleevent(req, rep);
+    else if (td_eq(req->cmd, "wait_for_process")) cmd_wait_process(req, rep);
+    else if (td_eq(req->cmd, "wait_for_window")) cmd_wait_window(req, rep);
     else if (td_eq(req->cmd, "bye")) td_reply_ok(rep, "bye");
     else td_reply_err(rep, TD1_ERR_UNKNOWN, "unknown");
     return 0;

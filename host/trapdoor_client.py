@@ -525,6 +525,21 @@ def self_test():
     assert body.lower().startswith(b"set_clipboard ") and b'"hello world"' in body
     body, png = prepare_command(b"get_clipboard")
     assert body.lower().startswith(b"get_clipboard")
+    body, png = prepare_command(b"activate_app SimpleText")
+    assert png is None and body.lower().startswith(b"activate_app simpletext")
+    body, png = prepare_command(b'open_document "HD:Documents:Read Me" "HD:Apps:SimpleText"')
+    assert b'"HD:Documents:Read Me"' in body and b"HD:Apps:SimpleText" in body
+    body, png = prepare_command(b"quit_app SimpleText")
+    assert body.lower().startswith(b"quit_app simpletext")
+    body, png = prepare_command(b"send_appleevent aevt quit SimpleText")
+    assert body.lower().startswith(b"send_appleevent aevt quit simpletext")
+    body, png = prepare_command(b"send_appleevent aevt oapp SIG=ttxt")
+    assert b"SIG ttxt" in body and body.lower().startswith(b"send_appleevent aevt oapp")
+    body, png = prepare_command(b"wait_for_process SimpleText 5 GONE=1")
+    assert b"wait_for_process SimpleText 5" in body and b"GONE 1" in body
+    body, png = prepare_command(b'wait_for_window "untitled" TIMEOUT=3 SCOPE=front')
+    assert body.lower().startswith(b"wait_for_window untitled")
+    assert b"TIMEOUT 3" in body and b"SCOPE front" in body
     enc, used = packbits_decode(bytes([0xFC, 0x41]), 5)
     assert enc == b"AAAAA" and used == 2
     enc, used = packbits_decode(bytes([2, 65, 66, 67]), 3)

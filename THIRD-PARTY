@@ -7,6 +7,10 @@ part of this repository. The NILLIB build variable points at it
 From guest/controls.c: the Time Manager sample of another application's
 window list, the menu-bar walk, the Cursor Device Manager click and
 drag, and the TEXT scrap (`ZeroScrap`, `PutScrap`, `GetScrap`, `InfoScrap`).
+Also from guest/controls.c: `send_event`, an Apple event addressed by
+process serial number, sent with `kAENoReply`, and an alias list when
+the event opens one document. From guest/main.c: the required core
+Apple event handlers, including quit.
 
 From native/secure/inspect.c: dialog text, standard controls, and
 clicking a control by its label. The copy does not call the other
@@ -16,10 +20,12 @@ process's menu, control, or window definition.
     include/nillib/nl_crsr.h
     include/nillib/nl_scrap.h
     include/nillib/nl_ui.h
+    include/nillib/nl_ae.h
     src/mac/nl_front.c
     src/mac/nl_crsr.c
     src/mac/nl_scrap.c
     src/mac/nl_ui.c
+    src/mac/nl_ae.c
     src/mac/nl_tm.c
     src/mac/nl_tm.h
 

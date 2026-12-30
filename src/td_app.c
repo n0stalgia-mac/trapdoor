@@ -5,6 +5,7 @@
 #include "td_input.h"
 #include "td_session.h"
 #include "td_shot.h"
+#include "nillib/nl_ae.h"
 #include "nillib/nl_crsr.h"
 #include "nillib/nl_front.h"
 #include "nillib/nl_ui.h"
@@ -245,6 +246,12 @@ static void do_menu(long result)
     HiliteMenu(0);
 }
 
+/* The handler must not call ExitToShell. The main loop does that. */
+static void request_quit(void)
+{
+    g_quit = 1;
+}
+
 static void handle_event(EventRecord *ev)
 {
     WindowPtr which;
@@ -274,6 +281,9 @@ static void handle_event(EventRecord *ev)
     case osEvt:
         if (((ev->message >> 24) & 0xFF) == 1)
             g_app.in_back = (ev->message & 1) == 0;
+        break;
+    case kHighLevelEvent:
+        nl_ae_handle(ev);
         break;
     default:
         break;
@@ -383,6 +393,7 @@ int main(void)
     make_window();
     td_input_install();
     td_shot_init();
+    (void)nl_ae_install(request_quit);
     g_app.srv = nl_mtcp_srv_open(g_app.reverse ? g_app.rev_host : NULL,
                                  g_app.rev_port, g_app.listen_port);
     td_session_init(&g_sess, g_parse, (int)sizeof g_parse, g_app.token,
