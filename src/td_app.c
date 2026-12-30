@@ -7,6 +7,7 @@
 #include "td_shot.h"
 #include "nillib/nl_crsr.h"
 #include "nillib/nl_front.h"
+#include "nillib/nl_ui.h"
 
 #include <string.h>
 
@@ -208,10 +209,17 @@ static void refresh_window(void)
     InvalRect(&g_win->portRect);
 }
 
+int td_app_hilited(void)
+{
+    WindowPeek w = (WindowPeek)g_win;
+    return w && w->visible && w->hilited;
+}
+
 static void quit_app(void)
 {
     g_quit = 1;
     nl_front_cancel();
+    nl_ui_cancel();
     nl_crsr_cancel();
     td_input_shutdown();
     if (g_app.srv) nl_mtcp_srv_shutdown(g_app.srv);

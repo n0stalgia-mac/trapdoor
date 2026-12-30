@@ -5,12 +5,18 @@ part of this repository. The NILLIB build variable points at it
 (default /Users/tycho/work/nillib).
 
 From guest/controls.c: the Time Manager sample of another application's
-window list, and the Cursor Device Manager click.
+window list, the menu-bar walk, and the Cursor Device Manager click.
+
+From native/secure/inspect.c: dialog text, standard controls, and
+clicking a control by its label. The copy does not call the other
+process's menu, control, or window definition.
 
     include/nillib/nl_front.h
     include/nillib/nl_crsr.h
+    include/nillib/nl_ui.h
     src/mac/nl_front.c
     src/mac/nl_crsr.c
+    src/mac/nl_ui.c
     src/mac/nl_tm.c
     src/mac/nl_tm.h
 

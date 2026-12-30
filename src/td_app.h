@@ -20,4 +20,7 @@ void td_app_format_status(char *dst, int cap);
 /* One event-loop turn. Pumps input and MacTCP. Does not read a command. */
 void td_app_yield(void);
 
+/* 1 when Trapdoor's window is visible and hilited. */
+int td_app_hilited(void);
+
 #endif

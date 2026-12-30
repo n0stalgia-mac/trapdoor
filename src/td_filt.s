@@ -3,12 +3,16 @@
 | old filter, busy, count, head, tail, 16 EventRecords, 16 dest bytes.
 | Bytes 2..5 of this code are Trapdoor's A5, patched at install.
 | Byte 6 is a scratch counter for the window walk.
+| Byte 7 stores the destination byte, including bit 7 (hold).
 | Entered with A1 = event and D0 = the GetNextEvent result word.
 | The same word sits at 4(A7).
 | No toolbox traps: Process Manager calls from inside GetNextEvent
 | blow the front application's stack.
-| Dest byte: 0 other app, 1 Trapdoor, 2 anywhere (cursor move),
-| 3 the front process (a click or a key).
+| Dest byte, low 7 bits: 0 other app, 1 Trapdoor, 2 anywhere
+| (cursor move), 3 the front process (a click or a key).
+| Bit 7 (0x80) on a mouseDown leaves the button down. Every other
+| mouse event still forces the button up. The low bits are the
+| destination; bit 7 is not part of the comparison.
 | Dest 3 is copied when this GetNextEvent is the front process.
 | A visible hilited window means that. Otherwise the mode word at
 | 316 decides: 1 compares CurApName with the Pascal name at 284,
@@ -57,6 +61,8 @@ after_old:
         move.w  8(%a0),%d1
         lea     268(%a0),%a3
         move.b  (%a3,%d1.w),%d2
+        move.b  %d2,327(%a0)
+        and.b   #0x7F,%d2
         cmp.b   #2,%d2
         beq     deliver
         cmp.b   #3,%d2
@@ -212,7 +218,16 @@ mouse_pos:
         move.b  #0xFF,0x08CF
         cmp.w   #0x70,%d1
         beq     move_only
-        | Button up, so StillDown returns false and a click is not a drag.
+        | Bit 7 of the stashed dest, and a mouseDown, leaves the button
+        | down so MenuSelect can track. Anything else forces it up, so a
+        | normal click is not a drag.
+        btst    #7,327(%a0)
+        beq     button_up
+        cmp.w   #1,%d1
+        bne     button_up
+        clr.b   0x0172
+        bra     force_true
+button_up:
         move.b  #0x80,0x0172
         bra     force_true
 move_only:

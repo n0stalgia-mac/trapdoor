@@ -7,6 +7,7 @@
 #include "td_shot.h"
 #include "nillib/nl_crsr.h"
 #include "nillib/nl_front.h"
+#include "nillib/nl_ui.h"
 
 #include <string.h>
 
@@ -37,6 +38,11 @@ enum { kRoot = 2, kCompMax = 48, kListCap = 16384, kTypeMax = 100 };
 
 static uint8_t g_body[kListCap];
 static NlFrontList g_wins;
+static union {
+    NlUiBar bar;
+    NlUiItems items;
+    NlUiRows rows;
+} g_ui;
 static int g_dirty;
 static int g_have_before;
 static ProcessSerialNumber g_before;
@@ -455,19 +461,33 @@ static int psn_eq(const ProcessSerialNumber *a, const ProcessSerialNumber *b)
 }
 
 /* After a click or key, the front process can change a few ticks later.
-   Wait until it does, or until the input queue has been empty for a short
-   while. Hard stop at 90 ticks and 120 turns. */
+   Wait until it does, or until the input queue has been empty for about a
+   second. Hard stop at 120 ticks. If this window is hilited and Trapdoor
+   was not already front, GetFrontProcess can still name the previous
+   application: report ourselves as soon as the window is hilited. */
 static OSErr read_front(ProcessSerialNumber *psn)
 {
     unsigned long start;
     unsigned long stable = 0;
     int spins = 0;
     int empty = 0;
+    int hi0;
+    int we_were_front = 0;
+    int saw_hi;
     OSErr err = procNotFound;
+    ProcessSerialNumber self;
     if (!g_dirty) return GetFrontProcess(psn);
+    hi0 = td_app_hilited();
+    saw_hi = hi0;
+    if (g_have_before && GetCurrentProcess(&self) == noErr && psn_eq(&g_before, &self))
+        we_were_front = 1;
+    if (hi0 && !we_were_front && GetCurrentProcess(psn) == noErr) {
+        g_dirty = 0;
+        return noErr;
+    }
     td_app_yield();
     start = TickCount();
-    while (spins++ < 120) {
+    while (spins++ < 200) {
         ProcessSerialNumber now;
         unsigned long t = TickCount();
         err = GetFrontProcess(&now);
@@ -478,18 +498,25 @@ static OSErr read_front(ProcessSerialNumber *psn)
                 return noErr;
             }
         }
-        if (td_input_pending() == 0) {
+        if (!we_were_front && td_app_hilited() && GetCurrentProcess(psn) == noErr) {
+            g_dirty = 0;
+            return noErr;
+        }
+        if (saw_hi && !td_app_hilited()) {
+            empty = 0;
+            saw_hi = 0;
+        } else if (td_input_pending() == 0) {
             if (!empty) {
                 empty = 1;
                 stable = t;
-            } else if ((long)(t - stable) >= 24) {
+            } else if ((long)(t - stable) >= 60) {
                 g_dirty = 0;
                 return err;
             }
         } else {
             empty = 0;
         }
-        if ((long)(t - start) >= 90) {
+        if ((long)(t - start) >= 120) {
             g_dirty = 0;
             return err;
         }
@@ -762,10 +789,47 @@ static long key_message(unsigned char code, unsigned char ch)
     return ((long)code << 8) | (long)ch;
 }
 
+static int click_at(TdReply *rep, int x, int y, int n, const char *what)
+{
+    long when;
+    int i;
+    td_input_pump();
+    if (td_input_pending() > 0) {
+        td_reply_err(rep, TD1_ERR_BUSY, "busy");
+        return -1;
+    }
+    if (nl_crsr_present()) {
+        int err;
+        note_input();
+        err = nl_crsr_click(x, y, n, yield_cb, NULL);
+        if (err == 0) {
+            td_reply_ok(rep, what);
+            report_drops(rep);
+            return 0;
+        }
+        if (err != -1) {
+            reply_os(rep, err, what);
+            report_drops(rep);
+            return -1;
+        }
+        g_dirty = 0;
+    }
+    if (need_input(rep, n * 2)) return -1;
+    note_input();
+    when = (long)TickCount();
+    for (i = 0; i < n; i++) {
+        td_input_post(mouseDown, 0, when, y, x, 0, TD_TO_FRONT);
+        td_input_post(mouseUp, 0, when, y, x, TD_MOD_BTN, TD_TO_FRONT);
+    }
+    if (wait_posted(rep)) return -1;
+    td_reply_ok(rep, what);
+    report_drops(rep);
+    return 0;
+}
+
 static void cmd_click(const Td1View *req, TdReply *rep)
 {
-    int x, y, n, i;
-    long when;
+    int x, y, n;
     if (req->nargs != 2 && req->nargs != 3) {
         td_reply_err(rep, TD1_ERR_SYNTAX, "click");
         return;
@@ -783,37 +847,7 @@ static void cmd_click(const Td1View *req, TdReply *rep)
         td_reply_err(rep, TD1_ERR_SYNTAX, "click");
         return;
     }
-    td_input_pump();
-    if (td_input_pending() > 0) {
-        td_reply_err(rep, TD1_ERR_BUSY, "busy");
-        return;
-    }
-    if (nl_crsr_present()) {
-        int err;
-        note_input();
-        err = nl_crsr_click(x, y, n, yield_cb, NULL);
-        if (err == 0) {
-            td_reply_ok(rep, "click");
-            report_drops(rep);
-            return;
-        }
-        if (err != -1) {
-            reply_os(rep, err, "click");
-            report_drops(rep);
-            return;
-        }
-        g_dirty = 0;
-    }
-    if (need_input(rep, n * 2)) return;
-    note_input();
-    when = (long)TickCount();
-    for (i = 0; i < n; i++) {
-        td_input_post(mouseDown, 0, when, y, x, 0, TD_TO_FRONT);
-        td_input_post(mouseUp, 0, when, y, x, TD_MOD_BTN, TD_TO_FRONT);
-    }
-    if (wait_posted(rep)) return;
-    td_reply_ok(rep, "click");
-    report_drops(rep);
+    click_at(rep, x, y, n, "click");
 }
 
 static void cmd_move(const Td1View *req, TdReply *rep)
@@ -1181,6 +1215,611 @@ static void fill_machine(TdReply *rep)
     td_reply_key(rep, "H", b);
 }
 
+static char fold_c(char c)
+{
+    if (c >= 'A' && c <= 'Z') return (char)(c - 'A' + 'a');
+    return c;
+}
+
+static int fold_eq(const char *a, const char *b)
+{
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        if (fold_c(*a) != fold_c(*b)) return 0;
+        a++;
+        b++;
+    }
+    return *a == 0 && *b == 0;
+}
+
+static int pure_int(const char *s, int *out)
+{
+    const char *p;
+    if (!s || !s[0]) return -1;
+    for (p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return -1;
+    }
+    return parse_int(s, out);
+}
+
+/* Join args[from..] with spaces. -1 if there is no text or it does not fit. */
+static int join_args(const Td1View *req, int from, char *dst, int cap)
+{
+    int i;
+    int n = 0;
+    if (!dst || cap < 1) return -1;
+    dst[0] = 0;
+    if (!req || from < 0 || from >= req->nargs) return -1;
+    for (i = from; i < req->nargs; i++) {
+        const char *s = req->args[i];
+        if (!s) s = "";
+        if (i > from) {
+            if (n + 1 >= cap) return -1;
+            dst[n++] = ' ';
+        }
+        while (*s) {
+            if (n + 1 >= cap) return -1;
+            dst[n++] = *s++;
+        }
+    }
+    dst[n] = 0;
+    if (!dst[0]) return -1;
+    return 0;
+}
+
+static int append_raw(uint8_t *dst, int cap, int n, const char *s)
+{
+    if (!s) s = "";
+    while (*s) {
+        char c = *s++;
+        if (c == '\t' || c == '\r' || c == '\n') c = ' ';
+        if (n < 0 || n + 1 >= cap) return -1;
+        dst[n++] = (uint8_t)c;
+    }
+    if (n >= 0 && n < cap) dst[n] = 0;
+    return n;
+}
+
+static int append_box(uint8_t *dst, int cap, int n, int l, int t, int r, int b)
+{
+    char line[16];
+    td_fmt_i(l, line, (int)sizeof line);
+    n = append_str(dst, cap, n, line);
+    n = append_str(dst, cap, n, " ");
+    td_fmt_i(t, line, (int)sizeof line);
+    n = append_str(dst, cap, n, line);
+    n = append_str(dst, cap, n, " ");
+    td_fmt_i(r, line, (int)sizeof line);
+    n = append_str(dst, cap, n, line);
+    n = append_str(dst, cap, n, " ");
+    td_fmt_i(b, line, (int)sizeof line);
+    n = append_str(dst, cap, n, line);
+    return n;
+}
+
+static void key_text(TdReply *rep, const char *key, const char *s)
+{
+    char buf[TD1_VAL_LEN];
+    int i = 0;
+    if (!s) s = "";
+    while (*s && i + 1 < (int)sizeof buf) {
+        char c = *s++;
+        if (c == '\t' || c == '\r' || c == '\n') c = ' ';
+        buf[i++] = c;
+    }
+    buf[i] = 0;
+    td_reply_key(rep, key, buf[0] ? buf : "?");
+}
+
+static void mark_text(char mark, int submenu, char *dst, int cap)
+{
+    unsigned char m;
+    dst[0] = 0;
+    if (submenu || cap < 2) return;
+    m = (unsigned char)mark;
+    if (m >= 32 && m <= 126) {
+        dst[0] = (char)m;
+        dst[1] = 0;
+    } else if (m != 0) {
+        td_fmt_i((int)m, dst, cap);
+    }
+}
+
+static void cmd_out(char cmd, char *dst, int cap)
+{
+    unsigned char c;
+    dst[0] = 0;
+    if (cap < 2) return;
+    c = (unsigned char)cmd;
+    if (c >= 32 && c <= 126) {
+        dst[0] = (char)c;
+        dst[1] = 0;
+    }
+}
+
+static void cmd_front_state(TdReply *rep)
+{
+    NlUiState st;
+    int rc;
+    rc = nl_ui_state(&st, yield_cb, NULL);
+    if (rc != 0) {
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "no sample");
+        return;
+    }
+    td_reply_ok(rep, st.app[0] ? st.app : "?");
+    td_reply_key(rep, "APP", st.app[0] ? st.app : "?");
+    if (!st.has_window) {
+        td_reply_key(rep, "NONE", "1");
+        return;
+    }
+    key_text(rep, "TITLE", st.title);
+    key_i(rep, "LEFT", st.left);
+    key_i(rep, "TOP", st.top);
+    key_i(rep, "RIGHT", st.right);
+    key_i(rep, "BOTTOM", st.bottom);
+    key_i(rep, "KIND", st.kind);
+    key_i(rep, "DIALOG", st.dialog);
+    key_i(rep, "ALERT", st.alert);
+    key_i(rep, "MODAL", st.modal);
+    key_i(rep, "VARIANT", st.variant);
+}
+
+static void cmd_menus(TdReply *rep)
+{
+    int rc;
+    int i;
+    int n = 0;
+    char num[16];
+    rc = nl_ui_menus(&g_ui.bar, yield_cb, NULL);
+    if (rc != 0) {
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "no sample");
+        return;
+    }
+    for (i = 0; i < g_ui.bar.count && i < NL_UI_MENUS; i++) {
+        NlUiMenu *m = &g_ui.bar.menu[i];
+        td_fmt_i(m->id, num, (int)sizeof num);
+        n = append_str(g_body, kListCap, n, num);
+        n = append_str(g_body, kListCap, n, "\t");
+        n = append_field(g_body, kListCap, n, m->title);
+        n = append_str(g_body, kListCap, n, "\t");
+        n = append_str(g_body, kListCap, n, m->enabled ? "1" : "0");
+        n = append_str(g_body, kListCap, n, "\r");
+        if (n < 0) break;
+    }
+    if (n < 0) n = 0;
+    g_body[n] = 0;
+    td_reply_ok(rep, "menus");
+    key_i(rep, "COUNT", g_ui.bar.count);
+    td_reply_key(rep, "APP", g_ui.bar.app[0] ? g_ui.bar.app : "?");
+    key_i(rep, "TRUNC", g_ui.bar.trunc ? 1 : 0);
+    rep->body = g_body;
+    rep->body_len = n;
+}
+
+static void cmd_menu_items(const Td1View *req, TdReply *rep)
+{
+    char name[TD1_ARG_LEN];
+    char extra[16];
+    int rc;
+    int i;
+    int n = 0;
+    if (!req || req->nargs < 1 || join_args(req, 0, name, (int)sizeof name)) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "menu_items");
+        return;
+    }
+    rc = nl_ui_items(name, &g_ui.items, yield_cb, NULL);
+    if (rc < 0) {
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "no sample");
+        return;
+    }
+    if (rc == 2) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "ambiguous");
+        return;
+    }
+    if (rc == 1) {
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "not found");
+        return;
+    }
+    for (i = 0; i < g_ui.items.count && i < NL_UI_ITEMS; i++) {
+        NlUiItem *it = &g_ui.items.item[i];
+        td_fmt_i(it->index, extra, (int)sizeof extra);
+        n = append_str(g_body, kListCap, n, extra);
+        n = append_str(g_body, kListCap, n, "\t");
+        n = append_field(g_body, kListCap, n, it->text);
+        n = append_str(g_body, kListCap, n, "\t");
+        n = append_str(g_body, kListCap, n, it->enabled ? "1" : "0");
+        n = append_str(g_body, kListCap, n, "\t");
+        mark_text(it->mark, it->submenu, extra, (int)sizeof extra);
+        n = append_raw(g_body, kListCap, n, extra);
+        n = append_str(g_body, kListCap, n, "\t");
+        cmd_out(it->cmd, extra, (int)sizeof extra);
+        n = append_raw(g_body, kListCap, n, extra);
+        n = append_str(g_body, kListCap, n, "\t");
+        n = append_str(g_body, kListCap, n, it->submenu ? "1" : "0");
+        n = append_str(g_body, kListCap, n, "\r");
+        if (n < 0) break;
+    }
+    if (n < 0) n = 0;
+    g_body[n] = 0;
+    td_reply_ok(rep, "menu_items");
+    key_i(rep, "COUNT", g_ui.items.count);
+    td_reply_key(rep, "APP", g_ui.items.app[0] ? g_ui.items.app : "?");
+    key_text(rep, "MENU", g_ui.items.title);
+    key_i(rep, "ID", g_ui.items.id);
+    key_i(rep, "TRUNC", g_ui.items.trunc ? 1 : 0);
+    rep->body = g_body;
+    rep->body_len = n;
+}
+
+static int find_item(const NlUiItems *it, const char *name, int *slot)
+{
+    int i;
+    int nmatch = 0;
+    int found = -1;
+    int as_i = 0;
+    for (i = 0; i < it->count && i < NL_UI_ITEMS; i++) {
+        if (fold_eq(it->item[i].text, name)) {
+            nmatch++;
+            found = i;
+        }
+    }
+    if (nmatch > 1) return 2;
+    if (nmatch == 1) {
+        *slot = found;
+        return 0;
+    }
+    if (pure_int(name, &as_i) == 0) {
+        for (i = 0; i < it->count && i < NL_UI_ITEMS; i++) {
+            if ((int)it->item[i].index == as_i) {
+                *slot = i;
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static int find_row(const NlUiRows *rows, const char *name, int *slot)
+{
+    int i;
+    int nmatch = 0;
+    int found = -1;
+    int as_i = 0;
+    for (i = 0; i < rows->count && i < NL_UI_ROWS; i++) {
+        if (fold_eq(rows->row[i].text, name)) {
+            nmatch++;
+            found = i;
+        }
+    }
+    if (nmatch > 1) return 2;
+    if (nmatch == 1) {
+        *slot = found;
+        return 0;
+    }
+    if (pure_int(name, &as_i) == 0) {
+        for (i = 0; i < rows->count && i < NL_UI_ROWS; i++) {
+            if ((int)rows->row[i].num == as_i) {
+                *slot = i;
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static int menu_points(const NlUiItems *it, int index, int *mx, int *my, int *ix, int *iy)
+{
+    int ih;
+    int n;
+    if (!it || it->right <= it->left || it->mbar_h < 1 || index < 1) return -1;
+    *mx = ((int)it->left + (int)it->right) / 2;
+    *my = (int)it->mbar_h / 2;
+    if (*my < 1) *my = 1;
+    n = it->count;
+    if (n < 1) n = 1;
+    ih = (int)it->height / n;
+    if (ih < 10 || ih > 40) ih = 16;
+    *ix = (int)it->left + 10;
+    *iy = (int)it->mbar_h + (index - 1) * ih + ih / 2;
+    return 0;
+}
+
+/* 0 posted, -1 not a typeable equivalent, -2 the reply is already set. */
+static int post_shortcut(TdReply *rep, unsigned char cmd)
+{
+    unsigned char code = 0;
+    unsigned char ch = 0;
+    int mods = 0;
+    long msg;
+    long when;
+    if (cmd >= 'A' && cmd <= 'Z') cmd = (unsigned char)(cmd - 'A' + 'a');
+    if (cmd < 32 || cmd > 126) return -1;
+    if (td_key_char(cmd, &code, &ch, &mods) != 0) return -1;
+    mods |= TD_MOD_CMD;
+    if (need_input(rep, 2)) return -2;
+    note_input();
+    msg = key_message(code, ch);
+    when = (long)TickCount();
+    td_input_post(keyDown, msg, when, 0, 0, mods, TD_TO_FRONT);
+    td_input_post(keyUp, msg, when, 0, 0, mods, TD_TO_FRONT);
+    if (wait_posted(rep)) return -2;
+    td_reply_ok(rep, "menu_select");
+    td_reply_key(rep, "VIA", "key");
+    report_drops(rep);
+    return 0;
+}
+
+static void select_mouse(TdReply *rep, int mx, int my, int ix, int iy)
+{
+    int err;
+    if (nl_crsr_present()) {
+        note_input();
+        err = nl_crsr_drag(mx, my, ix, iy, yield_cb, NULL);
+        if (err == 0) {
+            td_reply_ok(rep, "menu_select");
+            td_reply_key(rep, "VIA", "mouse");
+            report_drops(rep);
+            return;
+        }
+        if (err != -1) {
+            reply_os(rep, err, "menu_select");
+            report_drops(rep);
+            return;
+        }
+        g_dirty = 0;
+    }
+    if (nl_ui_track_begin(mx, my, ix, iy) != 0) {
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "no shortcut");
+        return;
+    }
+    if (need_input(rep, 1)) {
+        nl_ui_cancel();
+        return;
+    }
+    note_input();
+    td_input_post(mouseDown, 0, (long)TickCount(), my, mx, 0, TD_TO_FRONT | TD_HOLD);
+    if (wait_posted(rep)) {
+        nl_ui_track_finish(yield_cb, NULL);
+        return;
+    }
+    nl_ui_track_item();
+    nl_ui_track_finish(yield_cb, NULL);
+    td_reply_ok(rep, "menu_select");
+    td_reply_key(rep, "VIA", "mouse");
+    report_drops(rep);
+}
+
+static void cmd_menu_select(const Td1View *req, TdReply *rep)
+{
+    char item[TD1_ARG_LEN];
+    int rc;
+    int slot = 0;
+    int which;
+    int mx, my, ix, iy;
+    int posted;
+    NlUiItem *it;
+    if (!req || req->nargs < 2 || join_args(req, 1, item, (int)sizeof item)) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "menu_select");
+        return;
+    }
+    rc = nl_ui_items(req->args[0], &g_ui.items, yield_cb, NULL);
+    if (rc < 0) {
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "no sample");
+        return;
+    }
+    if (rc == 2) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "ambiguous");
+        return;
+    }
+    if (rc == 1) {
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "not found");
+        return;
+    }
+    which = find_item(&g_ui.items, item, &slot);
+    if (which == 2) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "ambiguous");
+        return;
+    }
+    if (which != 0) {
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "not found");
+        return;
+    }
+    it = &g_ui.items.item[slot];
+    if (!g_ui.items.enabled || !it->enabled) {
+        td_reply_err(rep, TD1_ERR_DENIED, "disabled");
+        return;
+    }
+    if (it->submenu) {
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "submenu");
+        return;
+    }
+    if (it->cmd) {
+        posted = post_shortcut(rep, (unsigned char)it->cmd);
+        if (posted == 0 || posted == -2) return;
+    }
+    if (menu_points(&g_ui.items, it->index, &mx, &my, &ix, &iy) != 0) {
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "no shortcut");
+        return;
+    }
+    select_mouse(rep, mx, my, ix, iy);
+}
+
+static void rows_body(TdReply *rep, const char *what, int dialog)
+{
+    int i;
+    int n = 0;
+    char num[16];
+    for (i = 0; i < g_ui.rows.count && i < NL_UI_ROWS; i++) {
+        NlUiRow *row = &g_ui.rows.row[i];
+        td_fmt_i(row->num, num, (int)sizeof num);
+        n = append_str(g_body, kListCap, n, num);
+        n = append_str(g_body, kListCap, n, "\t");
+        if (dialog) {
+            n = append_str(g_body, kListCap, n, row->kind[0] ? row->kind : "static");
+            n = append_str(g_body, kListCap, n, "\t");
+            n = append_str(g_body, kListCap, n, row->enabled ? "1" : "0");
+            n = append_str(g_body, kListCap, n, "\t");
+            n = append_field(g_body, kListCap, n, row->text);
+        } else {
+            n = append_field(g_body, kListCap, n, row->text);
+            n = append_str(g_body, kListCap, n, "\t");
+            n = append_str(g_body, kListCap, n, row->kind[0] ? row->kind : "control");
+            n = append_str(g_body, kListCap, n, "\t");
+            td_fmt_i(row->value, num, (int)sizeof num);
+            n = append_str(g_body, kListCap, n, num);
+            n = append_str(g_body, kListCap, n, "\t");
+            n = append_str(g_body, kListCap, n, row->enabled ? "1" : "0");
+        }
+        n = append_str(g_body, kListCap, n, "\t");
+        n = append_box(g_body, kListCap, n, row->left, row->top, row->right, row->bottom);
+        n = append_str(g_body, kListCap, n, "\r");
+        if (n < 0) break;
+    }
+    if (n < 0) n = 0;
+    g_body[n] = 0;
+    td_reply_ok(rep, what);
+    key_i(rep, "COUNT", g_ui.rows.count);
+    td_reply_key(rep, "APP", g_ui.rows.app[0] ? g_ui.rows.app : "?");
+    key_text(rep, "TITLE", g_ui.rows.title);
+    key_i(rep, "TRUNC", g_ui.rows.trunc ? 1 : 0);
+    rep->body = g_body;
+    rep->body_len = n;
+}
+
+static void cmd_dialog_text(TdReply *rep)
+{
+    int rc;
+    rc = nl_ui_dialog(&g_ui.rows, yield_cb, NULL);
+    if (rc < 0) {
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "no sample");
+        return;
+    }
+    if (rc == 1) {
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "no dialog");
+        return;
+    }
+    rows_body(rep, "dialog_text", 1);
+}
+
+static void cmd_controls(const Td1View *req, TdReply *rep)
+{
+    char name[TD1_ARG_LEN];
+    int rc;
+    const char *which = 0;
+    if (req && req->nargs > 0) {
+        if (join_args(req, 0, name, (int)sizeof name)) {
+            td_reply_err(rep, TD1_ERR_SYNTAX, "controls");
+            return;
+        }
+        which = name;
+    }
+    rc = nl_ui_controls(which, &g_ui.rows, yield_cb, NULL);
+    if (rc < 0) {
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "no sample");
+        return;
+    }
+    if (rc == 1) {
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "no window");
+        return;
+    }
+    rows_body(rep, "controls", 0);
+}
+
+static void cmd_click_control(const Td1View *req, TdReply *rep)
+{
+    char name[TD1_ARG_LEN];
+    int rc;
+    int slot = 0;
+    int which;
+    int x;
+    int y;
+    NlUiRow *row;
+    if (!req || req->nargs < 1 || join_args(req, 0, name, (int)sizeof name)) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "click_control");
+        return;
+    }
+    rc = nl_ui_controls(0, &g_ui.rows, yield_cb, NULL);
+    if (rc < 0) {
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "no sample");
+        return;
+    }
+    if (rc == 1) {
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "no window");
+        return;
+    }
+    which = find_row(&g_ui.rows, name, &slot);
+    if (which == 2) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "ambiguous");
+        return;
+    }
+    if (which != 0) {
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "not found");
+        return;
+    }
+    row = &g_ui.rows.row[slot];
+    if (!row->enabled) {
+        td_reply_err(rep, TD1_ERR_DENIED, "disabled");
+        return;
+    }
+    if (!row->visible || row->right <= row->left || row->bottom <= row->top) {
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "not found");
+        return;
+    }
+    x = ((int)row->left + (int)row->right) / 2;
+    y = ((int)row->top + (int)row->bottom) / 2;
+    click_at(rep, x, y, 1, "click_control");
+}
+
+static void cmd_wait_dialog(const Td1View *req, TdReply *rep)
+{
+    const char *tkey;
+    int timeout = 5;
+    int found = 0;
+    int spins = 0;
+    unsigned long start;
+    long limit;
+    NlUiState st;
+    if (!req || req->nargs > 1) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "wait_for_dialog");
+        return;
+    }
+    if (req->nargs == 1 && parse_int(req->args[0], &timeout)) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "wait_for_dialog");
+        return;
+    }
+    tkey = td_view_key(req, "TIMEOUT");
+    if (tkey && parse_int(tkey, &timeout)) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "wait_for_dialog");
+        return;
+    }
+    if (timeout < 0) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "wait_for_dialog");
+        return;
+    }
+    if (timeout > 60) timeout = 60;
+    start = TickCount();
+    limit = (long)timeout * 60L;
+    for (;;) {
+        if (nl_ui_state(&st, yield_cb, NULL) == 0 && st.has_window && st.dialog) {
+            found = 1;
+            break;
+        }
+        if (timeout == 0) break;
+        if ((long)(TickCount() - start) >= limit) break;
+        if (spins++ > 8000) break;
+        td_app_yield();
+    }
+    td_reply_ok(rep, "wait_for_dialog");
+    key_i(rep, "FOUND", found);
+    key_i(rep, "CHANGED", found);
+    key_i(rep, "TIMEOUT", timeout);
+    if (found) {
+        td_reply_key(rep, "APP", st.app[0] ? st.app : "?");
+        key_text(rep, "TITLE", st.title);
+        key_i(rep, "KIND", st.kind);
+    }
+}
+
 void td_hello_fill(void *ctx, TdReply *rep)
 {
     TdApp *app = (TdApp *)ctx;
@@ -1216,6 +1855,19 @@ int td_dispatch(void *ctx, const Td1View *req, TdReply *rep)
     else if (td_eq(req->cmd, "front")) cmd_front(rep);
     else if (td_eq(req->cmd, "windows")) cmd_windows(rep);
     else if (td_eq(req->cmd, "front_window")) cmd_front_window(rep);
+    else if (td_eq(req->cmd, "front_state")) {
+        if (req->nargs != 0) td_reply_err(rep, TD1_ERR_SYNTAX, "front_state");
+        else cmd_front_state(rep);
+    } else if (td_eq(req->cmd, "menus")) {
+        if (req->nargs != 0) td_reply_err(rep, TD1_ERR_SYNTAX, "menus");
+        else cmd_menus(rep);
+    } else if (td_eq(req->cmd, "menu_items")) cmd_menu_items(req, rep);
+    else if (td_eq(req->cmd, "menu_select")) cmd_menu_select(req, rep);
+    else if (td_eq(req->cmd, "dialog_text")) {
+        if (req->nargs != 0) td_reply_err(rep, TD1_ERR_SYNTAX, "dialog_text");
+        else cmd_dialog_text(rep);
+    } else if (td_eq(req->cmd, "controls")) cmd_controls(req, rep);
+    else if (td_eq(req->cmd, "click_control")) cmd_click_control(req, rep);
     else if (td_eq(req->cmd, "click")) cmd_click(req, rep);
     else if (td_eq(req->cmd, "move")) cmd_move(req, rep);
     else if (td_eq(req->cmd, "key")) cmd_key(req, rep);
@@ -1238,6 +1890,7 @@ int td_dispatch(void *ctx, const Td1View *req, TdReply *rep)
         if (req->nargs != 0) td_reply_err(rep, TD1_ERR_SYNTAX, "screen_sig");
         else cmd_screen_sig(rep);
     } else if (td_eq(req->cmd, "wait_for_screen_change")) cmd_wait_screen(req, rep);
+    else if (td_eq(req->cmd, "wait_for_dialog")) cmd_wait_dialog(req, rep);
     else if (td_eq(req->cmd, "bye")) td_reply_ok(rep, "bye");
     else td_reply_err(rep, TD1_ERR_UNKNOWN, "unknown");
     return 0;

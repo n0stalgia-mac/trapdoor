@@ -15,11 +15,13 @@ int td_input_pending(void);
 int td_input_space(void);
 
 /* Destination for one queued event. The filter reads this; it does not
-   decide. 0 is another application, 1 is Trapdoor, 2 is whichever process
-   is inside GetNextEvent (a cursor move). 3 is the front process, which is
-   where a click or a key goes: the front application receives it, and the
-   Process Manager switches if the point is in another application's window. */
-enum { TD_TO_OTHER = 0, TD_TO_SELF = 1, TD_TO_ANY = 2, TD_TO_FRONT = 3 };
+   decide. The low 7 bits: 0 is another application, 1 is Trapdoor, 2 is
+   whichever process is inside GetNextEvent (a cursor move). 3 is the front
+   process, which is where a click or a key goes: the front application
+   receives it, and the Process Manager switches if the point is in another
+   application's window. TD_HOLD (bit 7) on a mouseDown asks the filter to
+   leave the button down. The pump copies the byte unchanged. */
+enum { TD_TO_OTHER = 0, TD_TO_SELF = 1, TD_TO_ANY = 2, TD_TO_FRONT = 3, TD_HOLD = 0x80 };
 
 /* 0 on success, -1 if the pending buffer is full or input is not installed.
    v, h are global QuickDraw coordinates. */
