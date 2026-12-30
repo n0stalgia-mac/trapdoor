@@ -405,6 +405,116 @@ def do_clipboard_set(link, args):
     return call_line(link, "set_clipboard", [args["text"]])
 
 
+def mac_line(text, label):
+    raw = limit_text(text, 255, label)
+    if b"\r" in raw or b"\n" in raw:
+        raise ToolError("%s contains a line break" % label)
+    return raw
+
+
+def do_read_text(link, args):
+    keys = []
+    if "offset" in args:
+        keys.append((b"OFFSET", str(args["offset"]).encode("ascii")))
+    if "length" in args:
+        keys.append((b"LENGTH", str(args["length"]).encode("ascii")))
+    frame = tc.assemble_command(b"read_text", [mac_line(args["path"], "path")], keys)
+    return call_frame(link, frame)
+
+
+def do_write_text(link, args):
+    append = bool(args.get("append"))
+    overwrite = bool(args.get("overwrite"))
+    if append and overwrite:
+        raise ToolError("provide append or overwrite")
+    keys = []
+    if append:
+        keys.append((b"APPEND", b"1"))
+    if overwrite:
+        keys.append((b"OVERWRITE", b"1"))
+    if "creator" in args:
+        keys.append((b"CREATOR", mac_line(args["creator"], "creator")))
+    text = args.get("text", "")
+    raw = limit_text(text, 4096, "text")
+    path = mac_line(args["path"], "path")
+    # A quoted argument cannot hold a line break, a leading @, or 256 bytes.
+    if "\n" in text or "\r" in text or text[:1] == "@" or len(raw) >= 256:
+        frame = tc.assemble_command(b"write_text", [path], keys, raw)
+    elif "text" in args:
+        frame = tc.assemble_command(b"write_text", [path, raw], keys)
+    else:
+        frame = tc.assemble_command(b"write_text", [path], keys)
+    return call_frame(link, frame)
+
+
+def do_search(link, args):
+    name = args.get("name")
+    pattern = args.get("pattern")
+    ext = args.get("extension")
+    file_type = args.get("file_type")
+    creator = args.get("creator")
+    if name and pattern:
+        raise ToolError("provide name or pattern")
+    if not any((name, pattern, ext, file_type, creator)):
+        raise ToolError("provide a name, pattern, extension, file type, or creator")
+    keys = []
+    if name:
+        keys.append((b"NAME", mac_line(name, "name")))
+    if pattern:
+        keys.append((b"PATTERN", mac_line(pattern, "pattern")))
+    if ext:
+        keys.append((b"EXT", mac_line(ext, "extension")))
+    if file_type:
+        keys.append((b"TYPE", mac_line(file_type, "file_type")))
+    if creator:
+        keys.append((b"CREATOR", mac_line(creator, "creator")))
+    if "max_depth" in args:
+        keys.append((b"DEPTH", str(args["max_depth"]).encode("ascii")))
+    if "limit" in args:
+        keys.append((b"LIMIT", str(args["limit"]).encode("ascii")))
+    frame = tc.assemble_command(b"search_files", [mac_line(args["path"], "path")], keys)
+    return call_frame(link, frame)
+
+
+def do_list_resources(link, args):
+    keys = []
+    if "resource_type" in args:
+        keys.append((b"TYPE", mac_line(args["resource_type"], "resource_type")))
+    if "offset" in args:
+        keys.append((b"OFFSET", str(args["offset"]).encode("ascii")))
+    if "limit" in args:
+        keys.append((b"LIMIT", str(args["limit"]).encode("ascii")))
+    frame = tc.assemble_command(b"list_resources", [mac_line(args["path"], "path")], keys)
+    return call_frame(link, frame)
+
+
+def do_get_resource(link, args):
+    keys = [
+        (b"TYPE", mac_line(args["resource_type"], "resource_type")),
+        (b"ID", str(int(args["id"])).encode("ascii")),
+    ]
+    if "offset" in args:
+        keys.append((b"OFFSET", str(args["offset"]).encode("ascii")))
+    if "length" in args:
+        keys.append((b"LENGTH", str(args["length"]).encode("ascii")))
+    frame = tc.assemble_command(b"get_resource", [mac_line(args["path"], "path")], keys)
+    return call_frame(link, frame)
+
+
+def do_menu_state(link, args):
+    menu = args.get("menu")
+    item = args.get("item")
+    if item and not menu:
+        raise ToolError("item requires menu")
+    keys = []
+    if menu:
+        keys.append((b"MENU", mac_line(menu, "menu")))
+    if item:
+        keys.append((b"ITEM", mac_line(item, "item")))
+    frame = tc.assemble_command(b"get_menu_state", [], keys)
+    return call_frame(link, frame)
+
+
 def do_script(link, args):
     source = args["source"]
     raw = limit_text(source, tc.SCRIPT_MAX, "source")
@@ -989,6 +1099,88 @@ def register():
         }, ("path",)),
         do_download, read_only=True)
 
+    add("read_text",
+        "Read a text file's data fork. offset starts at 0. length is at most 4096. "
+        "The body is the bytes. A CR in the file stays a CR on the wire.",
+        obj({
+            "path": string("HFS path of a file."),
+            "offset": integer("Byte offset in the data fork.", 0, 2147483647),
+            "length": integer("Bytes to read, at most 4096.", 0, 4096),
+        }, ("path",)),
+        do_read_text, read_only=True)
+    add("write_text",
+        "Create or replace a text file. New files are type TEXT and creator ttxt. "
+        "append adds to the data fork. overwrite replaces the data fork and keeps the resource fork. "
+        "Line feeds become CR.",
+        obj({
+            "path": string("HFS path of the file."),
+            "text": string("Text to write. Omit it for an empty file.", minimum=0, maximum=4096),
+            "creator": string("Four-character creator for a new file.", minimum=4, maximum=4),
+            "append": boolean("Append to an existing file, or create it."),
+            "overwrite": boolean("Replace the data fork, or create the file."),
+        }, ("path",)),
+        do_write_text, destructive=True)
+    add("search_files",
+        "Search a folder recursively for file names. At least one of name, pattern, "
+        "extension, file_type, or creator is required. name and pattern together are refused.",
+        obj({
+            "path": string("HFS path of the folder."),
+            "name": string("Exact file name. A-Z are folded.", minimum=1, maximum=64),
+            "pattern": string("One-star glob. ? is one byte. A-Z are folded.", minimum=1, maximum=64),
+            "extension": string("Extension after the last dot, without the dot.",
+                                minimum=1, maximum=31, pattern=r"^[^.]+$"),
+            "file_type": string("Four-character file type.", minimum=4, maximum=4),
+            "creator": string("Four-character creator.", minimum=4, maximum=4),
+            "max_depth": integer("Folder depth. 0 is this folder only. The default is 16.", 0, 32),
+            "limit": integer("Maximum matching files. The default is 32.", 1, 64),
+        }, ("path",)),
+        do_search, read_only=True)
+    add("rename_file",
+        "Rename a file or folder in place. An existing name is refused.",
+        obj({
+            "source": string("HFS path."),
+            "new_name": string("New leaf name, from 1 to 31 characters, with no colon.",
+                               minimum=1, maximum=31),
+        }, ("source", "new_name")),
+        lambda link, args: call_line(link, "rename_file", [args["source"], args["new_name"]]),
+        destructive=True)
+    add("move_file",
+        "Move a file or folder into another folder. The leaf name is kept. "
+        "A different volume is copied, then the source is deleted.",
+        obj({
+            "source": string("HFS path to move."),
+            "destination": string("HFS path of the destination folder."),
+        }, ("source", "destination")),
+        lambda link, args: call_line(link, "move_file", [args["source"], args["destination"]]),
+        destructive=True)
+    add("list_resources",
+        "List resources in a file: type, id, name, and size. The map is read. Resources are not loaded.",
+        obj({
+            "path": string("HFS path of a file."),
+            "resource_type": string("Four-character type. Omit it for every type.", minimum=4, maximum=4),
+            "offset": integer("Number of matching resources to skip.", 0, 2147483647),
+            "limit": integer("Maximum resources to return. The default is 32.", 1, 32),
+        }, ("path",)),
+        do_list_resources, read_only=True)
+    add("get_resource",
+        "Return one resource's bytes by type and id. A compressed resource is the on-disk bytes.",
+        obj({
+            "path": string("HFS path of a file."),
+            "resource_type": string("Four-character resource type.", minimum=4, maximum=4),
+            "id": integer("Resource id.", -32768, 32767),
+            "offset": integer("Byte offset in the resource.", 0, 2147483647),
+            "length": integer("Bytes to return, at most 4096.", 0, 4096),
+        }, ("path", "resource_type", "id")),
+        do_get_resource, read_only=True)
+    add("get_menu_state",
+        "Report the front application's menus and items: enabled, checked, and the command key. "
+        "menu is a title or an id. item is a title or an index.",
+        obj({
+            "menu": string("Menu title or menu id."),
+            "item": string("Item title, or a decimal index when no title matches."),
+        }),
+        do_menu_state, read_only=True)
+
 
 register()
 
@@ -1432,6 +1624,11 @@ class FakeLink(object):
                     "EOF": eof,
                 },
             }, chunk
+        if cmd == b"read_text":
+            return {
+                "seq": seq, "ok": True, "code": 0, "text": "read_text",
+                "keys": {"OFFSET": "0", "BYTES": "3", "TOTAL": "3", "EOF": "1"},
+            }, b"a\rb"
         if cmd == b"upload_file":
             offset = int(keys.get("OFFSET", "0"))
             total = int(keys.get("TOTAL", "0"))
@@ -1535,6 +1732,8 @@ def _self_test():
         "screenshot", "click", "move", "key", "type", "apps", "front",
         "windows", "ls", "vols", "launch", "screen_sig",
         "wait_for_screen_change", "wait_for_dialog",
+        "read_text", "write_text", "search_files", "rename_file",
+        "move_file", "list_resources", "get_resource", "get_menu_state",
     )
     for name in needed:
         check(name in names, name)
@@ -1668,6 +1867,112 @@ def _self_test():
     finally:
         if os.path.exists(src):
             os.unlink(src)
+
+    reading = early.dispatch({
+        "jsonrpc": "2.0", "id": 17, "method": "tools/call",
+        "params": {
+            "name": "read_text",
+            "arguments": {"path": "HD:Notes", "offset": 40000, "length": 100},
+        },
+    })
+    check(reading["result"]["isError"] is False, reading)
+    check(b"OFFSET 40000" in fake.sent[-1] and b"LENGTH 100" in fake.sent[-1], fake.sent[-1])
+    check(fake.sent[-1].startswith(b"read_text "), fake.sent[-1])
+    check("a\nb" in reading["result"]["content"][0]["text"], reading["result"])
+
+    written = early.dispatch({
+        "jsonrpc": "2.0", "id": 18, "method": "tools/call",
+        "params": {"name": "write_text", "arguments": {"path": "HD:Notes", "text": "a\nb"}},
+    })
+    check(written["result"]["isError"] is False, written)
+    check(fake.sent[-1].startswith(b"write_text"), fake.sent[-1])
+    check(b"LEN " in fake.sent[-1] and b"\n" in fake.sent[-1], fake.sent[-1])
+
+    held = len(fake.sent)
+    both = early.dispatch({
+        "jsonrpc": "2.0", "id": 19, "method": "tools/call",
+        "params": {
+            "name": "write_text",
+            "arguments": {"path": "HD:Notes", "text": "a", "append": True, "overwrite": True},
+        },
+    })
+    check(both["result"]["isError"] is True, both)
+    check(len(fake.sent) == held, fake.sent)
+
+    found = early.dispatch({
+        "jsonrpc": "2.0", "id": 20, "method": "tools/call",
+        "params": {
+            "name": "search_files",
+            "arguments": {
+                "path": "HD:Folder",
+                "name": "ReadMe",
+                "extension": "txt",
+                "max_depth": 2,
+                "limit": 4,
+            },
+        },
+    })
+    check(found["result"]["isError"] is False, found)
+    check(b"NAME ReadMe" in fake.sent[-1] and b"EXT txt" in fake.sent[-1], fake.sent[-1])
+    check(b"DEPTH 2" in fake.sent[-1] and b"LIMIT 4" in fake.sent[-1], fake.sent[-1])
+    held = len(fake.sent)
+    bare_search = early.dispatch({
+        "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+        "params": {"name": "search_files", "arguments": {"path": "HD:Folder"}},
+    })
+    check(bare_search["result"]["isError"] is True, bare_search)
+    both_names = early.dispatch({
+        "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+        "params": {
+            "name": "search_files",
+            "arguments": {"path": "HD:Folder", "name": "A", "pattern": "B"},
+        },
+    })
+    check(both_names["result"]["isError"] is True, both_names)
+    check(len(fake.sent) == held, "search was sent")
+
+    renamed = early.dispatch({
+        "jsonrpc": "2.0", "id": 23, "method": "tools/call",
+        "params": {"name": "rename_file", "arguments": {"source": "HD:A:Old", "new_name": "New"}},
+    })
+    check(renamed["result"]["isError"] is False, renamed)
+    check(fake.sent[-1] == b"rename_file HD:A:Old New\r.\r", fake.sent[-1])
+    moved = early.dispatch({
+        "jsonrpc": "2.0", "id": 24, "method": "tools/call",
+        "params": {"name": "move_file", "arguments": {"source": "HD:A:File", "destination": "HD:B:"}},
+    })
+    check(moved["result"]["isError"] is False, moved)
+    check(fake.sent[-1] == b"move_file HD:A:File HD:B:\r.\r", fake.sent[-1])
+
+    listed_res = early.dispatch({
+        "jsonrpc": "2.0", "id": 25, "method": "tools/call",
+        "params": {"name": "list_resources", "arguments": {"path": "HD:File", "resource_type": "vers"}},
+    })
+    check(listed_res["result"]["isError"] is False, listed_res)
+    check(b"TYPE vers" in fake.sent[-1], fake.sent[-1])
+    got = early.dispatch({
+        "jsonrpc": "2.0", "id": 26, "method": "tools/call",
+        "params": {
+            "name": "get_resource",
+            "arguments": {"path": "HD:File", "resource_type": "SIZE", "id": -1},
+        },
+    })
+    check(got["result"]["isError"] is False, got)
+    check(b"ID -1" in fake.sent[-1] and b"TYPE SIZE" in fake.sent[-1], fake.sent[-1])
+
+    menus_now = early.dispatch({
+        "jsonrpc": "2.0", "id": 27, "method": "tools/call",
+        "params": {"name": "get_menu_state", "arguments": {}},
+    })
+    check(menus_now["result"]["isError"] is False, menus_now)
+    check(fake.sent[-1] == b"get_menu_state\r.\r", fake.sent[-1])
+    held = len(fake.sent)
+    item_only = early.dispatch({
+        "jsonrpc": "2.0", "id": 28, "method": "tools/call",
+        "params": {"name": "get_menu_state", "arguments": {"item": "Quit"}},
+    })
+    check(item_only["result"]["isError"] is True, item_only)
+    check(len(fake.sent) == held, "menu was sent")
 
     inner = FakeLink()
     drop = Server(DropLink(inner))

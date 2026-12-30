@@ -24,4 +24,8 @@ void td_files_reset(void);
 /* 1 when req is a file command. The reply is filled either way. */
 int td_cmd_files(const Td1View *req, TdReply *rep);
 
+/* 1 when req is read_text, write_text, search_files, rename_file,
+   move_file, list_resources, get_resource, or get_menu_state. */
+int td_cmd_extra(const Td1View *req, TdReply *rep);
+
 #endif

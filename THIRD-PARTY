@@ -14,7 +14,9 @@ Apple event handlers, including quit.
 
 From native/secure/inspect.c: dialog text, standard controls, and
 clicking a control by its label. The copy does not call the other
-process's menu, control, or window definition.
+process's menu, control, or window definition. get_menu_state walks
+that same menu list and reads the item mark and command bytes. It
+does not call the menu definition.
 
     include/nillib/nl_front.h
     include/nillib/nl_crsr.h
@@ -41,7 +43,11 @@ From native/kit/transfer.c: one slice of that stream (header, data fork,
 pad, resource fork). From guest/files.c: open one fork, move a bounded
 run of bytes, close it. From native/secure/file_tools.c: copy both forks,
 then apply Finder info with PBSetCatInfo and clear the comment and the
-put-away field. The HFS calls are parameter blocks, so System 6 can run
+put-away field. Also from that file: the case-folded * and ? name match,
+the catalog walk limits, and PBCatMove for a same-volume move. nl_hfs
+also sets the end of a fork, lists a directory, deletes an empty
+directory, and walks parent directories to see whether one folder is
+inside another. The HFS calls are parameter blocks, so System 6 can run
 them. Finder flags are stored in full. The stream is MacBinary II,
 and the commands are TD1 lines.
 
@@ -79,6 +85,20 @@ Apple's interface, already used by nilLib, and is not a Sprout copy.
 
     include/nillib/nl_info.h
     src/mac/nl_info.c
+
+From native/secure/file_tools.c: the case-folded * and ? name match used
+by search_files. From native/classic/resource_map.c: paging a resource
+map without loading resources. From native/classic/inventory_mac.c: open
+a resource file read-only and restore CurResFile. From
+native/classic/developer.c: a resource byte range is read from the fork,
+and a compressed resource is not decompressed.
+
+    include/nillib/nl_match.h
+    include/nillib/nl_rmap.h
+    include/nillib/nl_res.h
+    src/text/nl_match.c
+    src/rsrcfork/nl_rmap.c
+    src/mac/nl_res.c
 
 Each of those files carries the same copyright notice. The license follows.
 

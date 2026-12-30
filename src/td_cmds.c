@@ -3059,6 +3059,9 @@ int td_dispatch(void *ctx, const Td1View *req, TdReply *rep)
     else if (td_cmd_files(req, rep)) {
         /* get_file_info, download_file, upload_file, create_folder,
            copy_file, and delete_file fill the reply themselves. */
+    } else if (td_cmd_extra(req, rep)) {
+        /* read_text, write_text, search_files, rename_file, move_file,
+           list_resources, get_resource, and get_menu_state. */
     } else if (td_eq(req->cmd, "bye")) {
         td_files_reset();
         td_reply_ok(rep, "bye");

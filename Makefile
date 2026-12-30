@@ -17,11 +17,14 @@ test: tests/test_host
 tests/test_host: tests/test_host.c src/td_session.c src/td_keys.c src/td_session.h src/td_keys.h \
 		$(NILLIB)/src/td1/td1.c $(NILLIB)/src/packbits/packbits.c \
 		$(NILLIB)/src/samp/nl_samp.c $(NILLIB)/src/mbin/nl_mbin.c \
+		$(NILLIB)/src/text/nl_match.c $(NILLIB)/src/rsrcfork/nl_rmap.c \
 		$(NILLIB)/include/nillib/td1.h $(NILLIB)/include/nillib/packbits.h \
-		$(NILLIB)/include/nillib/nl_samp.h $(NILLIB)/include/nillib/nl_mbin.h
+		$(NILLIB)/include/nillib/nl_samp.h $(NILLIB)/include/nillib/nl_mbin.h \
+		$(NILLIB)/include/nillib/nl_match.h $(NILLIB)/include/nillib/nl_rmap.h
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ tests/test_host.c src/td_session.c src/td_keys.c \
 		$(NILLIB)/src/td1/td1.c $(NILLIB)/src/packbits/packbits.c \
-		$(NILLIB)/src/samp/nl_samp.c $(NILLIB)/src/mbin/nl_mbin.c
+		$(NILLIB)/src/samp/nl_samp.c $(NILLIB)/src/mbin/nl_mbin.c \
+		$(NILLIB)/src/text/nl_match.c $(NILLIB)/src/rsrcfork/nl_rmap.c
 
 68k:
 	cmake -S . -B build-68k -DNILLIB="$(NILLIB)" -DCMAKE_TOOLCHAIN_FILE=$(RETRO68)/m68k-apple-macos/cmake/retro68.toolchain.cmake

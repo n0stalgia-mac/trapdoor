@@ -47,7 +47,7 @@ Headers are at most 1 KB, not counting a `LEN` body.
 
 ## Commands
 
-`ping`, `caps`, `about`, `status`, `get_status`, `get_system_info`, `get_network_info`, `list_extensions`, `list_control_panels`, `list_fonts`, `get_application_info`, `ls`, `vols`, `get_file_info`, `download_file`, `upload_file`, `create_folder`, `copy_file`, `delete_file`, `launch`, `apps`, `activate_app`, `open_document`, `quit_app`, `send_appleevent`, `execute_applescript`, `front`, `windows`, `front_window`, `front_state`, `menus`, `menu_items`, `menu_select`, `dialog_text`, `controls`, `click_control`, `click`, `move`, `mouse_drag`, `key`, `type`, `type_text`, `get_clipboard`, `set_clipboard`, `screenshot`, `screen_sig`, `wait_for_screen_change`, `wait_for_dialog`, `wait_for_process`, `wait_for_window`, `bye`.
+`ping`, `caps`, `about`, `status`, `get_status`, `get_system_info`, `get_network_info`, `list_extensions`, `list_control_panels`, `list_fonts`, `get_application_info`, `ls`, `vols`, `get_file_info`, `download_file`, `upload_file`, `create_folder`, `copy_file`, `delete_file`, `read_text`, `write_text`, `search_files`, `rename_file`, `move_file`, `list_resources`, `get_resource`, `launch`, `apps`, `activate_app`, `open_document`, `quit_app`, `send_appleevent`, `execute_applescript`, `front`, `windows`, `front_window`, `front_state`, `menus`, `menu_items`, `get_menu_state`, `menu_select`, `dialog_text`, `controls`, `click_control`, `click`, `move`, `mouse_drag`, `key`, `type`, `type_text`, `get_clipboard`, `set_clipboard`, `screenshot`, `screen_sig`, `wait_for_screen_change`, `wait_for_dialog`, `wait_for_process`, `wait_for_window`, `bye`.
 
 `launch` uses `LaunchApplication` and needs a file path (`"HD:Text:SimpleText"`). `click x y` takes an optional repeat count. `key` takes a name (`return`, `left`, `a`, `shift`) and optional modifier words after it. `type` and `type_text` take quoted text. `bye` closes this connection. In reverse mode the agent dials again.
 
@@ -91,6 +91,16 @@ The timeout is seconds, default 5, and values above 60 are capped at 60. Zero co
 `menus` takes no arguments. Each body line is menu id, tab, title, tab, enabled (`1` or `0`). The Apple menu title (character `0x14`) is written `Apple`. Keys: `COUNT`, `APP`, `TRUNC` (`1` if the bar was longer than 16 menus).
 
 `menu_items` takes a menu id or a title. Further words are joined, so `menu_items Save As` is one title. An all-digit argument is the menu id when that id is on the bar. Each body line is index, tab, text, tab, enabled, tab, mark, tab, command-key equivalent, tab, submenu (`1` or `0`). The mark is the character when it is printable, otherwise the decimal (`18` is the check mark). A hierarchical item has submenu `1`, an empty mark, and an empty equivalent. Keys: `COUNT`, `APP`, `MENU`, `ID`, `TRUNC`. `1001` `ambiguous` if the title matches two menus. `1008` `not found` if it matches none.
+
+`get_menu_state` takes no positional arguments. `MENU` is a title or a decimal id. An all-digit `MENU` is the id first, then a title. `ITEM` is a title, or an index when no title matches. `ITEM` without `MENU` is `1001` `item`. Two menus with that title are `1001` `ambiguous`. None is `1008` `not found`. No sample is `1008` `no sample`.
+
+```
+get_menu_state
+get_menu_state MENU=File
+get_menu_state MENU=File ITEM=Quit
+```
+
+Each body line is menu id, tab, title, tab, menu enabled (`1` or `0`), tab, item index, tab, item text, tab, item enabled, tab, checked, tab, command key, CR. Checked is the check mark (`18`) and not a submenu. A command key is a byte from 32 to 126. A submenu item is not checked and has an empty command key. The Apple menu title (character `0x14`) is written `Apple`. A menu with no items is one line with item index 0. An empty item stays empty. The list stops at about 40 lines. Keys: `COUNT`, `APP`, `TRUNC`. When one menu was requested and found, also `MENU` and `ID`.
 
 `menu_select <menu> <item>` chooses an item in the front application. The first word is the menu (id or title). The remaining words are the item title, or an all-digit token is the item index when no title matches. A command-key equivalent is posted with the command modifier (`VIA key`), without shift for a letter. Otherwise the button is held down on the menu title and released on the item (`VIA mouse`). That path posts the gesture; it does not report whether the application ran the item. `1003` `disabled` if the menu or the item is disabled. `1008` `submenu` for a hierarchical item. `1008` `no shortcut` when there is no equivalent and the menu geometry could not be read. `1007` `dropped` if the event was not delivered.
 
@@ -346,6 +356,65 @@ copy_file "HD:Folder:Src" "HD:Folder:Dst"
 delete_file "HD:Folder:File"
 ```
 
+`read_text <path>` reads the data fork. `OFFSET` defaults to 0. `LENGTH` defaults to the rest of the fork or 4096, whichever is smaller, and is at most 4096. `LENGTH` 0 is `1001` `length`. `OFFSET` past the end is `1001` `offset`. `OFFSET` equal to the file size returns `BYTES` 0 and `EOF` 1, with no body. Reply keys: `OFFSET`, `BYTES`, `TOTAL` (the data fork size), `EOF`. The body is those bytes. A CR stays a CR. A folder is `-50` `folder`. An alias is read as the alias file.
+
+```
+read_text "HD:Folder:File"
+read_text "HD:Folder:File" OFFSET=0 LENGTH=100
+```
+
+`write_text <path> [text]` creates a file or writes its data fork. The text is the second argument or a `LEN` body, not both. Neither writes an empty file. `LF` and `CRLF` become one `CR`. A bare `CR` stays. `BYTES` is the length after that conversion.
+
+```
+write_text "HD:Folder:File" "hello"
+write_text "HD:Folder:File" APPEND=1
+write_text "HD:Folder:File"
+OVERWRITE 1
+CREATOR ttxt
+LEN 7
+one<CR>two
+.
+```
+
+`APPEND` `1` appends, and creates the file when it is missing. `OVERWRITE` `1` replaces the data fork only, and creates the file when it is missing. Both flags, or any other value, is `1001`. An existing file with neither flag is `-48` `exists`. A new file is type `TEXT` and creator `ttxt`. `CREATOR` is four characters and is used only for a new file. A `CREATOR` that is not four characters is `1001` `creator` even when the file already exists. An existing file keeps its type, creator, and resource fork. A locked file is `-45` `locked` and is not unlocked. An alias is `1003` `alias`. A folder is `-50` `folder`. A data fork that would pass 2 GiB is `1006` `too big`. An empty append to an existing file changes nothing. Reply keys: `BYTES`, `TOTAL` (the data fork size after the write), `APPEND` (`0` or `1`), `NEW` (`1` when the file was created).
+
+`search_files <folder> [name]` walks a folder for matching files. The second argument is `NAME` when the `NAME` key is absent. Both together is `1001` `name`. At least one of `NAME`, `PATTERN`, `EXT`, `TYPE`, or `CREATOR` is required. `NAME` and `PATTERN` together is `1001` `name`. The other filters combine. `PATTERN` is one `*` and `?`, and folds `A`–`Z` only. `EXT` is the part after the last dot, with no dot in the key, at most 31 characters. `TYPE` and `CREATOR` are four bytes. Names and patterns are at most 64 characters.
+
+```
+search_files "HD:Folder:" "ReadMe"
+search_files "HD:Folder:" NAME=ReadMe
+search_files "HD:Folder:" PATTERN=Read*
+search_files "HD:Folder:" EXT=txt TYPE=TEXT CREATOR=ttxt LIMIT=32 DEPTH=16
+```
+
+`DEPTH` defaults to 16. `0` is this folder only. Above 32 is `1001`. `LIMIT` defaults to 32 and must be from 1 to 64. Matching files are listed. Folders are walked and are not listed. The search root is not listed. An alias directory (Finder flag `0x8000`) is not descended. The walk stops after 512 catalog entries or about 180 ticks, and yields while it runs. A name that contains a zero byte is skipped. A path longer than 255 is omitted. Those stops set `TRUNC` `1` and still return the matches already collected. A catalog error fails the command. Reply keys: `COUNT`, `SCANNED`, `TRUNC`. Each body line is `f`, tab, path, tab, type, tab, creator, tab, data fork size, tab, resource fork size, CR.
+
+`rename_file <path> <name>` renames a file or a folder in place. Two arguments, no keys, no body. The new leaf is 1 to 31 characters, with no colon and no byte below 32. An existing different name is `-48` `exists`. The same HFS name with different bytes (case) is renamed. Identical bytes are left as they are. A volume-only path is `1001`. A missing file is `-43`. The reply is `OK` `rename_file` with `NAME`.
+
+```
+rename_file "HD:A:Old" "New"
+```
+
+`move_file <path> <folder>` moves a file or a folder into an existing folder. The leaf name is kept. Two arguments, no keys, no body. An existing leaf in the destination is `-48` `exists`. A destination that is not a folder is `-50` `folder`. The same volume uses `PBCatMove`. A different volume copies both forks, restores the resource-fork prefix the File Manager stamps at close, and deletes the source only after that copy succeeds. A folder is not moved into itself or into a descendant (`-122` `inside`). A locked file on the copy path is `-45` `locked`. Combined forks over 128 MiB are `1006` `too big`. A folder tree is copied to depth 32. Alias files are copied as files. A single file whose source cannot be deleted after the copy is removed from the destination. A folder whose source cannot be deleted after the copy is left in both places. The reply is `OK` `move_file` with `FOLDER` and `NAME`.
+
+```
+move_file "HD:A:File" "HD:B:"
+```
+
+`list_resources <path>` lists the resource map. It does not load resources. `TYPE` is an optional four-character filter. `OFFSET` skips that many matches and defaults to 0. `LIMIT` defaults to 32 and must be from 1 to 32. An empty resource fork is `COUNT` 0 and `TOTAL` 0. A bad map is `-199` `bad map`. A folder is `-50` `folder`. Each body line is type, tab, id, tab, name, tab, size, CR. A nonprintable type byte is `?`. A tab or a line break in a name is a space. An unnamed resource has an empty name. Reply keys: `COUNT` (lines written), `TOTAL` (matches in the map), `TRUNC`. `NEXT` is the next `OFFSET` when more remain.
+
+```
+list_resources "HD:File"
+list_resources "HD:File" TYPE=vers OFFSET=0 LIMIT=32
+```
+
+`get_resource <path>` returns one resource. `TYPE` and `ID` are required. `ID` is from -32768 to 32767. `OFFSET` and `LENGTH` follow `read_text`, and `LENGTH` is at most 4096. `LENGTH` 0 is `1001` `length`. `OFFSET` past the resource is `1001` `offset`. `OFFSET` equal to the size, including an empty resource at 0, returns `BYTES` 0 and `EOF` 1, with no body. The file is opened read-only and `CurResFile` is restored. Two resources with that type and id are `1001` `duplicate`. A missing resource is `-192` `not found`. A compressed resource is the on-disk bytes and `COMP` is 1. It is not decompressed. Reply keys: `TYPE`, `ID`, `BYTES`, `TOTAL` (the size in the map), `OFFSET`, `EOF`, `COMP`. On 68K, if neither `HOpenResFile` nor `OpenRFPerm` exists, the reply is `1008` `unavailable`.
+
+```
+get_resource "HD:File" TYPE=vers ID=1 OFFSET=0 LENGTH=4096
+get_resource "HD:File" TYPE=SIZE ID=-1
+```
+
 ## Transports
 
 Both modes speak the same protocol. The host sends `HELLO` first.
@@ -441,6 +510,8 @@ python3 host/trapdoor_mcp.py --self-test
 
 A client sends `initialize`, then the notification `notifications/initialized`, then `tools/list` and `tools/call`. The JSON-RPC method `ping` does not call the Mac. The tool named `ping` does. `download_file` and `upload_file` take an HFS `path`. `local_path` is a host file and follows the host client's `@` rules: a name ending in `.bin` that is MacBinary II keeps both forks, and any other file is the data fork. `upload_file` also accepts base64 `data`. One call is the whole file. The wrapper sends the 4096-byte chunks. `file_type`, `creator`, `flags`, and `rsrc` are the host client's encode hints. `overwrite` must be true to replace a file.
 
+`read_text` takes `path`, `offset`, and `length`. `write_text` takes `path`, `text`, `creator`, `append`, and `overwrite`. `append` and `overwrite` together are refused before the command is sent. A single line shorter than 256 MacRoman bytes is an argument. A line break, a leading `@`, or a longer text is a `LEN` body. `search_files` takes `path`, `name`, `pattern`, `extension`, `file_type`, `creator`, `max_depth`, and `limit`. `rename_file` takes `source` and `new_name`. `move_file` takes `source` and `destination`. `list_resources` takes `path`, `resource_type`, `offset`, and `limit`. `get_resource` takes `path`, `resource_type`, `id`, `offset`, and `length`. `get_menu_state` takes `menu` and `item`. `item` without `menu` is refused before the command is sent. The wire keys are `TYPE`, `ID`, `MENU`, and `ITEM`.
+
 An MCP client can launch it with the working directory set to this repository:
 
 ```json
@@ -501,6 +572,7 @@ An earlier 68k build was exercised on Snow's Mac IIx (640x480, 1-bit, 8 MB): HEL
 - If a future PowerPC system calls `jGNEFilter` with native code, this 68000 filter will not run. System 7.5 does not do that.
 - M2, the INIT form, is not built.
 - File transfer keeps one 4096-byte chunk on the Mac. Combined forks over 128 MiB are refused. `upload_file` replaces a file only with `OVERWRITE` `1`, and refuses an alias. `delete_file` does not clear a lock, does not delete a folder, and does not use the Trash. A MacBinary comment is rejected. The host client holds the assembled stream. These commands have not been run on Snow or on a real Mac.
+- `read_text` and `get_resource` return at most 4096 bytes. `write_text` takes at most 4096 bytes and converts `LF` to `CR`. `search_files` returns at most 64 files, scans at most 512 catalog entries, and stops after about 180 ticks. `list_resources` returns at most 32 resources. `get_menu_state` returns at most about 40 lines and does not call the menu definition. A cross-volume `move_file` of a folder that cannot delete the source afterwards leaves the source and the copy. These commands have not been run on Snow or on a real Mac.
 - Listen mode has not been verified on a real network.
 
 ## Credits

@@ -1,7 +1,9 @@
 /* Host tests: quoting, TD1 round trip, session, packbits, key codes. */
 #include "td_keys.h"
 #include "td_session.h"
+#include "nillib/nl_match.h"
 #include "nillib/nl_mbin.h"
+#include "nillib/nl_rmap.h"
 #include "nillib/nl_samp.h"
 #include "nillib/packbits.h"
 #include "nillib/td1.h"
@@ -438,6 +440,187 @@ static void test_mbin(void)
     }
 }
 
+static void test_match(void)
+{
+    unsigned char dst[16];
+    uint32_t n = 99;
+    static const unsigned char lf[] = { 'a', 10, 'b' };
+    static const unsigned char crlf[] = { 'a', 13, 10, 'b' };
+    static const unsigned char lflf[] = { 10, 10 };
+    static const unsigned char cr[] = { 13 };
+    static const unsigned char mix[] = { 'a', 10, 'b', 13, 10, 'c' };
+
+    check(nl_match_eq("AbC", "abc") == 1, "eq fold");
+    check(nl_match_eq("ab", "abc") == 0, "eq short");
+    check(nl_match_eq(0, "a") == 0, "eq null");
+    check(nl_match_glob("a*c", "abc") == 1, "glob mid");
+    check(nl_match_glob("a*c", "abbc") == 1, "glob long");
+    check(nl_match_glob("a*c", "ac") == 1, "glob empty star");
+    check(nl_match_glob("a*c", "ab") == 0, "glob miss");
+    check(nl_match_glob("*", "hello") == 1, "glob all");
+    check(nl_match_glob("*", "") == 1, "glob star empty");
+    check(nl_match_glob("", "") == 1, "glob empty");
+    check(nl_match_glob("", "a") == 0, "glob empty pat");
+    check(nl_match_glob("?", "a") == 1, "glob one");
+    check(nl_match_glob("?", "ab") == 0, "glob one long");
+    check(nl_match_glob("a?", "ab") == 1, "glob a?");
+    check(nl_match_glob("A*", "abc") == 1, "glob fold");
+    check(nl_match_glob("a*c", "ABC") == 1, "glob fold both");
+    check(nl_match_glob("a*b*c", "axbyc") == 1, "glob two stars");
+    check(nl_match_glob(0, "a") == 0, "glob null");
+
+    check(nl_match_lf_to_cr(0, 0, 0, 0, &n) == 0 && n == 0, "cr empty");
+    n = 99;
+    check(nl_match_lf_to_cr(lf, 3, dst, 16, &n) == 0 && n == 3, "cr lf");
+    check(dst[0] == 'a' && dst[1] == 13 && dst[2] == 'b', "cr lf bytes");
+    n = 99;
+    check(nl_match_lf_to_cr(crlf, 4, dst, 16, &n) == 0 && n == 3, "cr crlf");
+    check(dst[0] == 'a' && dst[1] == 13 && dst[2] == 'b', "cr crlf bytes");
+    n = 99;
+    check(nl_match_lf_to_cr(lflf, 2, dst, 16, &n) == 0 && n == 2, "cr two lf");
+    check(dst[0] == 13 && dst[1] == 13, "cr two bytes");
+    n = 99;
+    check(nl_match_lf_to_cr(cr, 1, dst, 16, &n) == 0 && n == 1 && dst[0] == 13, "cr bare");
+    n = 99;
+    check(nl_match_lf_to_cr(mix, 6, dst, 16, &n) == 0 && n == 5, "cr mix");
+    check(dst[0] == 'a' && dst[1] == 13 && dst[2] == 'b' && dst[3] == 13 && dst[4] == 'c',
+          "cr mix bytes");
+    check(nl_match_lf_to_cr(lf, 3, dst, 2, &n) == -1, "cr cap");
+}
+
+/* One 'STR ' 128 named "T" with data "Hi".
+   Data offset 16, map offset 22, map size 52, file length 74.
+   The reference's data offset is 0, so the bytes sit at fork offset 20. */
+static const uint8_t k_one_str[] = {
+    0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x16,
+    0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x34,
+    0x00, 0x00, 0x00, 0x02, 'H', 'i',
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0x00, 0x1C, 0x00, 0x32,
+    0x00, 0x00,
+    'S', 'T', 'R', ' ', 0x00, 0x00, 0x00, 0x0A,
+    0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00,
+    0x01, 'T'
+};
+
+typedef struct MemFork {
+    const uint8_t *p;
+    uint32_t n;
+} MemFork;
+
+static int mem_read(void *ctx, uint32_t off, void *dst, uint32_t n)
+{
+    MemFork *m = (MemFork *)ctx;
+    if (n == 0) return 0;
+    if (!m || !dst || off > m->n || n > m->n - off) return -1;
+    memcpy(dst, m->p + off, (size_t)n);
+    return 0;
+}
+
+static void put16(uint8_t *p, unsigned v)
+{
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)v;
+}
+
+static void put32(uint8_t *p, uint32_t v)
+{
+    put16(p, (unsigned)(v >> 16));
+    put16(p + 2, (unsigned)v);
+}
+
+static void test_rmap(void)
+{
+    MemFork mem;
+    NlRmapPage page;
+    short id;
+    unsigned char kind[4];
+    uint8_t fork[128];
+    uint8_t bad[10];
+
+    check(sizeof k_one_str == 74, "one str size");
+    check(k_one_str[20] == 'H' && k_one_str[21] == 'i', "one str data");
+    check(k_one_str[46] == 0x00 && k_one_str[47] == 0x1C, "type list");
+    check(k_one_str[72] == 1 && k_one_str[73] == 'T', "pascal T");
+    mem.p = k_one_str;
+    mem.n = 74;
+    check(nl_rmap_page(mem_read, &mem, 74, 0, 0, 0, 32, &page) == 0, "one str");
+    check(page.count == 1 && page.total == 1, "one count");
+    check(page.rows[0].id == 128, "one id");
+    check(memcmp(page.rows[0].type, "STR ", 4) == 0, "one type");
+    check(page.rows[0].size == 2 && page.rows[0].offset == 20, "one span");
+    check(page.rows[0].name[0] == 1 && page.rows[0].name[1] == 'T', "one name");
+    check(page.rows[0].attrs == 0, "one attrs");
+
+    memset(bad, 0, sizeof bad);
+    mem.p = bad;
+    mem.n = 10;
+    check(nl_rmap_page(mem_read, &mem, 10, 0, 0, 0, 32, &page) == -1, "short fork");
+    check(nl_rmap_page(mem_read, &mem, 0, 0, 0, 0, 32, &page) == 0, "empty");
+    check(page.count == 0 && page.total == 0, "empty counts");
+    check(nl_rmap_page(mem_read, &mem, 0, 0, 0, 0, 0, &page) == -1, "limit 0");
+    check(nl_rmap_page(mem_read, &mem, 0, 0, 0, 0, 33, &page) == -1, "limit 33");
+
+    /* Three 'STR ' resources. Data offset 16, map offset 31, map size 78.
+       Ids 1, 2, 3. Names "A", "B", and none. Data bytes a, b, c. */
+    memset(fork, 0, sizeof fork);
+    put32(fork + 0, 16);
+    put32(fork + 4, 31);
+    put32(fork + 8, 15);
+    put32(fork + 12, 78);
+    put32(fork + 16, 1);
+    fork[20] = 'a';
+    put32(fork + 21, 1);
+    fork[25] = 'b';
+    put32(fork + 26, 1);
+    fork[30] = 'c';
+    put16(fork + 31 + 24, 28);
+    put16(fork + 31 + 26, 74);
+    put16(fork + 31 + 28, 0);
+    memcpy(fork + 31 + 30, "STR ", 4);
+    put16(fork + 31 + 34, 2);
+    put16(fork + 31 + 36, 10);
+    put16(fork + 69, 1);
+    put16(fork + 71, 0);
+    put32(fork + 73, 0);
+    put16(fork + 81, 2);
+    put16(fork + 83, 2);
+    put32(fork + 85, 5);
+    put16(fork + 93, 3);
+    put16(fork + 95, 0xFFFF);
+    put32(fork + 97, 10);
+    fork[105] = 1;
+    fork[106] = 'A';
+    fork[107] = 1;
+    fork[108] = 'B';
+    check(31 + 78 == 109, "three end");
+
+    mem.p = fork;
+    mem.n = 109;
+    check(nl_rmap_page(mem_read, &mem, 109, 0, 0, 0, 32, &page) == 0, "three");
+    check(page.count == 3 && page.total == 3, "three counts");
+    check(page.rows[0].id == 1 && page.rows[1].id == 2 && page.rows[2].id == 3, "three ids");
+    check(page.rows[0].name[0] == 1 && page.rows[0].name[1] == 'A', "name A");
+    check(page.rows[1].name[0] == 1 && page.rows[1].name[1] == 'B', "name B");
+    check(page.rows[2].name[0] == 0, "unnamed");
+    check(page.rows[1].offset == 25 && page.rows[1].size == 1, "mid span");
+
+    memcpy(kind, "STR ", 4);
+    check(nl_rmap_page(mem_read, &mem, 109, kind, 0, 1, 1, &page) == 0, "skip");
+    check(page.count == 1 && page.total == 3 && page.rows[0].id == 2, "middle");
+    memcpy(kind, "ICON", 4);
+    check(nl_rmap_page(mem_read, &mem, 109, kind, 0, 0, 32, &page) == 0, "other type");
+    check(page.count == 0 && page.total == 0, "other none");
+    id = 3;
+    check(nl_rmap_page(mem_read, &mem, 109, 0, &id, 0, 32, &page) == 0, "id 3");
+    check(page.count == 1 && page.total == 1 && page.rows[0].id == 3, "id counted");
+    id = 9;
+    check(nl_rmap_page(mem_read, &mem, 109, 0, &id, 0, 32, &page) == 0, "id miss");
+    check(page.count == 0 && page.total == 0, "id miss counts");
+}
+
 int main(void)
 {
     test_quote();
@@ -447,6 +630,8 @@ int main(void)
     test_keys();
     test_samp();
     test_mbin();
+    test_match();
+    test_rmap();
     if (g_fail) {
         fprintf(stderr, "%d failed\n", g_fail);
         return 1;
