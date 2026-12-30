@@ -303,6 +303,32 @@ static void test_keys(void)
     check(td_key_char('!', &code, &ch, &mods) == 0 && code == 0x12, "bang is 1");
     check((mods & TD_MOD_SHIFT) != 0 && (mods & TD_MOD_BTN) != 0, "shift and button up");
     check(td_key_char(0x83, &code, &ch, &mods) != 0, "unmapped macroman");
+    {
+        int bit = 0;
+        check(td_mod_bit("CMD", &bit) == 0 && bit == TD_MOD_CMD, "cmd bit");
+        check(td_mod_bit("shift", &bit) == 0 && bit == TD_MOD_SHIFT, "shift bit");
+        check(td_mod_bit("OPT", &bit) == 0 && bit == TD_MOD_OPT, "opt bit");
+        check(td_mod_bit("CTRL", &bit) == 0 && bit == TD_MOD_CTRL, "ctrl bit");
+        check(td_mod_bit("caps", &bit) == 0 && bit == TD_MOD_CAPS, "caps bit");
+        check(td_mod_bit("a", &bit) != 0, "a is not a modifier");
+        check(td_key_name("a", &code, &ch, &mods) == 0, "a for cmd");
+        td_key_extra(&ch, &mods, TD_MOD_CMD);
+        check(ch == 'a' && (mods & TD_MOD_CMD) != 0 && (mods & TD_MOD_SHIFT) == 0, "a cmd");
+        check(td_key_name("s", &code, &ch, &mods) == 0, "s for all");
+        td_key_extra(&ch, &mods, TD_MOD_CMD | TD_MOD_SHIFT | TD_MOD_OPT | TD_MOD_CTRL);
+        check(ch == 'S', "s shifts");
+        check((mods & TD_MOD_CMD) && (mods & TD_MOD_SHIFT) &&
+              (mods & TD_MOD_OPT) && (mods & TD_MOD_CTRL), "s all mods");
+        check(td_key_name("left", &code, &ch, &mods) == 0, "left for shift");
+        td_key_extra(&ch, &mods, TD_MOD_SHIFT);
+        check(code == 0x7B && ch == 0x1C && (mods & TD_MOD_SHIFT) != 0, "left shift");
+        check(td_key_name("1", &code, &ch, &mods) == 0, "digit 1");
+        td_key_extra(&ch, &mods, TD_MOD_SHIFT);
+        check(ch == '!' && code == 0x12, "shifted 1");
+        check(td_key_char('A', &code, &ch, &mods) == 0, "A again");
+        td_key_extra(&ch, &mods, TD_MOD_SHIFT);
+        check(ch == 'A' && (mods & TD_MOD_SHIFT) != 0, "A stays A");
+    }
 }
 
 int main(void)

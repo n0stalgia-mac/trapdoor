@@ -47,9 +47,9 @@ Headers are at most 1 KB, not counting a `LEN` body.
 
 ## Commands
 
-`ping`, `caps`, `about`, `status`, `ls`, `vols`, `launch`, `apps`, `front`, `windows`, `front_window`, `front_state`, `menus`, `menu_items`, `menu_select`, `dialog_text`, `controls`, `click_control`, `click`, `move`, `key`, `type`, `screenshot`, `screen_sig`, `wait_for_screen_change`, `wait_for_dialog`, `bye`.
+`ping`, `caps`, `about`, `status`, `ls`, `vols`, `launch`, `apps`, `front`, `windows`, `front_window`, `front_state`, `menus`, `menu_items`, `menu_select`, `dialog_text`, `controls`, `click_control`, `click`, `move`, `mouse_drag`, `key`, `type`, `type_text`, `get_clipboard`, `set_clipboard`, `screenshot`, `screen_sig`, `wait_for_screen_change`, `wait_for_dialog`, `bye`.
 
-`launch` uses `LaunchApplication` and needs a file path (`"HD:Text:SimpleText"`). `click x y` takes an optional repeat count. `key` takes a name (`return`, `left`, `a`, `shift`). `type` takes quoted text. `bye` closes this connection. In reverse mode the agent dials again.
+`launch` uses `LaunchApplication` and needs a file path (`"HD:Text:SimpleText"`). `click x y` takes an optional repeat count. `key` takes a name (`return`, `left`, `a`, `shift`) and optional modifier words after it. `type` and `type_text` take quoted text. `bye` closes this connection. In reverse mode the agent dials again.
 
 `screenshot` with no arguments grabs the whole screen. `screenshot x y w h` grabs that rectangle in full-resolution coordinates. Keys, from `KEY=value` on the host or from TD1 key lines:
 
@@ -100,6 +100,54 @@ The timeout is seconds, default 5, and values above 60 are capped at 60. Zero co
 
 `click_control <label>` clicks the centre of a control through the same path as `click`. The label is case-insensitive. Further words are joined. An all-digit token is the `controls` index when no title matches. `1001` `ambiguous`, `1003` `disabled`, `1008` `not found`.
 
+`mouse_drag x1 y1 x2 y2 [steps]` presses at `(x1, y1)`, moves to `(x2, y2)` in `steps` segments with the button held, and releases. `steps` defaults to 12 and must be from 1 to 32. The last segment lands on the end point. Coordinates are global QuickDraw points, the same as `click`.
+
+```
+mouse_drag 20 40 200 40
+mouse_drag 20 40 200 40 8
+```
+
+When the Cursor Device Manager is present the reply key `VIA` is `crsr`. The button goes down at the start, the first move is about 48 ms later, and each further move is about 16 ms. The button comes up from a Time Manager task. If Gestalt says the manager is present but no device can be opened, the filter path below is used. An error after the device is open is returned as that error.
+
+Without the manager, `VIA` is `filter`. The mouse-down is posted with the hold bit (`TD_HOLD`). The timer is told to go before that delivery is waited on. TextEdit tracks inside the mouse-down and does not yield, so a move that starts only after the wait returns is never seen. On 68k, `Button`, `StillDown`, `WaitMouseUp`, and `GetMouse` are patched for the gesture. The application sees the button held and the pointer on the segment the timer last wrote. The button traps write the toolbox Boolean `$0100` at `4(SP)`. TextEdit tests that word after `_WaitMouseUp`, so a result left only in D0 is read as button-up and the drag ends as a click. `GetMouse` stores the global point and jumps to the original trap, which still runs `GlobalToLocal`. The timer does not leave `MBState` down while those patches are in: on an ADB Mac the driver treats that as a real release and posts mouse-up. It holds the start for about 48 ms after go, moves one segment every 8 ms, holds the end for about 32 ms, then the patches call through and the button reads as up. A mouse-up is posted at the end point. The patches come off when the gesture ends, on quit, and if the post fails. `STEPS` is the count used. The reply means the gesture was posted. `1007` `dropped` if the mouse-down or mouse-up is not delivered, or if the timer does not finish.
+
+`key <name> [CMD|SHIFT|OPT|CTRL|CAPS ...]` posts a key-down and a key-up. The name is unchanged: `key a`, `key left`, `key shift`, `key return`. Words after the name are modifiers. `CMD` and `command`, `SHIFT`, `OPT` and `option`, `CTRL` and `control`, and `CAPS` and `capslock` are accepted in either case.
+
+```
+key a
+key a CMD
+key left SHIFT
+key s CMD SHIFT OPT CTRL
+```
+
+`SHIFT` changes an unshifted US letter or symbol, so `key a SHIFT` is `A` and `key 1 SHIFT` is `!`. `key A` is still `A` with shift. `CMD`, `OPT`, `CTRL`, and `CAPS` set that bit and leave the character alone, so `key s CMD` is `s` with the command bit. The bits are on the event. The keymap bit is set for the named key when the event is delivered, not for the modifier keys. Option characters are not translated through the KCHR. `key shift` still presses the shift key itself.
+
+`type` and `type_text` are the same command. The first argument is the text, quoted on the wire when it contains a space. Further words are the same modifiers, applied to every character.
+
+```
+type "Hello"
+type_text "Hello"
+type_text "ab" SHIFT
+type "s" CMD
+```
+
+At most 100 characters. A character that is not on the US keyboard is `1008`. An empty string posts nothing and replies `OK`.
+
+`get_clipboard` takes no arguments. It returns the TEXT desk scrap. The body is the MacRoman bytes. Keys are `BYTES` (the byte count), `TYPE` (`TEXT` when a TEXT entry exists, including a zero-length one, otherwise `NONE`), and `WHERE`. `LEN` is only the body marker. A reply does not use it as a key.
+
+`WHERE` comes from `InfoScrap`: `mem` when `scrapState` is positive (the scrap is in memory), `file` when it is zero (the scrap is in the Clipboard file), and `none` when it is negative (nothing is loaded). A file scrap is read with `LoadScrap` and then `GetScrap`. An empty scrap, a scrap with no TEXT, or a missing Clipboard file is `OK` with `BYTES 0`, `TYPE NONE`, and no body, so there is no `LEN` line. Other scrap types are ignored. TEXT longer than 16383 bytes is `1006` and is not copied.
+
+On System 7 and later, Trapdoor brings itself forward first, so the front application is suspended and can write its private scrap into the desk scrap, then Trapdoor switches back. That is two short waits. If the switch does not finish, the reply is `1008` `no sync` and the previous application is brought forward again when it can be. System 6 has one application, so there is no switch. The same Scrap Manager traps are used on both.
+
+`set_clipboard <text>` replaces the desk scrap. The text is one argument, quoted the same way as `type`.
+
+```
+set_clipboard "Hello"
+set_clipboard ""
+```
+
+`ZeroScrap` clears the scrap. A non-empty argument is then `PutScrap` of type TEXT. The reply keys are `BYTES` and `TYPE` (`TEXT`, or `NONE` when the argument is empty). There is no body, so there is no `LEN` line. The argument is at most 255 MacRoman bytes, which is one TD1 argument, and it cannot contain a NUL. On System 7 and later the same front-application switch as `get_clipboard` runs, so the application that comes forward again can see the new scrap count. If `PutScrap` fails, the scrap has already been cleared.
+
 `wait_for_dialog` waits, yielding through `td_app_yield`, until the front window is a dialog or an alert. Forms:
 
 ```
@@ -133,11 +181,11 @@ MacTCP calls are asynchronous and polled from the event loop. No completion rout
 
 The status window shows MacTCP, mode, connection state, peer, local address, and the last command. `status` returns the same text. The app uses `WaitNextEvent`, accepts suspend and resume, and keeps serving in the background, which is what happens when it is launched from Startup Items and the Finder comes forward.
 
-When Gestalt says the Cursor Device Manager is present, `click` and `move` use it (`CrsrDevMoveTo`, `CrsrDevButtonDown`, `CrsrDevButtonUp`). The button comes up from a Time Manager task, so the click is a real device event. A click on another application's window reaches that application while Trapdoor is front. A click on Trapdoor's own window still reaches Trapdoor. The manager is not on System 6. If Gestalt says it is present but no device can be opened, `click` and `move` fall back to the filter below. An error from the manager after the device is open is returned as that error.
+When Gestalt says the Cursor Device Manager is present, `click`, `move`, and `mouse_drag` use it (`CrsrDevMoveTo`, `CrsrDevButtonDown`, `CrsrDevButtonUp`). The button comes up from a Time Manager task, so the click is a real device event. A click on another application's window reaches that application while Trapdoor is front. A click on Trapdoor's own window still reaches Trapdoor. The manager is not on System 6. If Gestalt says it is present but no device can be opened, `click`, `move`, and `mouse_drag` fall back to the filter below. An error from the manager after the device is open is returned as that error.
 
 Systems without the manager keep a `jGNEFilter` in the system heap. A click or a key is copied over a null event when the process inside `GetNextEvent` is the front process. The filter decides that from a visible hilited window, or from the front process name, or from Trapdoor's `A5` when Trapdoor is front. The Process Manager then brings forward the application that owns the window under the point. A cursor move is copied for whichever process is inside `GetNextEvent`. An event still queued after about two seconds is dropped, and the reply is `1007` with text `dropped`. The filter does not call the Process Manager. It is 68000 code. On a System 7.5 PowerPC it runs through the 68k emulator, which is how `GetNextEvent` is entered on that system. It is not a PowerPC universal procedure pointer.
 
-On the filter path, cursor position is written to `MouseTemp`, `RawMouse`, `Mouse`, `CrsrNew`, and `CrsrCouple`. The mouse button low-memory byte is left up so a click is not treated as a drag, unless the destination byte has bit 7 set (`TD_HOLD`) on a mouse-down. `menu_select` uses that hold, and a Time Manager task keeps the button down until it moves to the item and releases it. The cursor vertical blank can still write the hardware button, which is up, between those writes. Keys update the keymap when the event is delivered.
+On the filter path, cursor position is written to `MouseTemp`, `RawMouse`, `Mouse`, `CrsrNew`, and `CrsrCouple`. The mouse button low-memory byte is left up so a click is not treated as a drag, unless the destination byte has bit 7 set (`TD_HOLD`) on a mouse-down. `menu_select` uses that hold. A Time Manager task keeps the button down and moves the pointer for a menu drag, because `MenuSelect` does not call `GetNextEvent` and the cursor task samples the hardware button, which is up. `mouse_drag` does not leave `MBState` down on 68k. It patches `Button`, `StillDown`, `WaitMouseUp`, and `GetMouse` for the gesture, and the same timer publishes the pointer. An ADB driver posts mouse-up if `MBState` is forced down while the hardware button is up. Keys update the keymap for the named key when the event is delivered. Modifier words set the event bits. They do not hold the modifier keys down in the keymap.
 
 ## Host client
 
@@ -203,7 +251,8 @@ An earlier 68k build was exercised on Snow's Mac IIx (640x480, 1-bit, 8 MB): HEL
 - `screen_sig` and `wait_for_screen_change` sample a coarse grid. A one-pixel edit, or a blink smaller than `STEP`, can leave `SIG` unchanged. The cursor is hidden for the sample and does not change `SIG`. A still screen is stable. Text in the Trapdoor status window is a real change. `INDEXED` does not quantize 16-bit or 32-bit screens.
 - Sampling another application's windows, menus, dialog items, or controls waits until that application is the current one, copies from a Time Manager task, and gives up after a bounded wait. The copy calls no traps and does not run the other process's menu, control, or window definition. A window or control is read only when it sits in the application zone or, for the front process, the system zone. Menu lists, menu records, and window titles may also sit in the system heap or elsewhere in that process's partition. The system zone header can lie below 0x2000, and a block there is still in the heap. `SCOPE front` means only the front application was read. A window sample is kept only when `ApplZone` lies in that process's partition, so a new `CurApName` is not labeled with the previous windows. System-heap windows are reported for the front process only. On a 24-bit machine the high byte of a handle is stripped before the pointer is used. A handle or a record has to be even. A menu-list byte, a menu item, or a character of a Pascal string may be odd, so an odd-length title is still copied. Menus are capped at 16, items at 32, and dialog or control rows at 20. Edit text is not read. A custom menu definition that does not use the standard item list will not parse. On a 32-bit system `VARIANT` is `-1`, and `ALERT` and `MODAL` may be `-1`.
 - On a 24-bit machine, screenshot calls `SwapMMUMode` around the pixel copy so a slot-space frame buffer is readable. Addresses are not stripped to 24 bits.
-- Without the Cursor Device Manager, a click or a key is delivered to the front process inside `GetNextEvent`. The Process Manager brings forward the application that owns the window under the point. An event still queued after about two seconds is dropped (`1007`, text `dropped`, key `DROPPED`). `menu_select` without a command key holds the button from a Time Manager task, because `MenuSelect` does not call `GetNextEvent`. `VIA mouse` means the gesture was posted. The button is released when the gesture ends, on quit, and if the post fails. There is no general drag command.
+- Without the Cursor Device Manager, a click or a key is delivered to the front process inside `GetNextEvent`. The Process Manager brings forward the application that owns the window under the point. An event still queued after about two seconds is dropped (`1007`, text `dropped`, key `DROPPED`). `menu_select` without a command key holds the button from a Time Manager task. `MenuSelect` does not call `GetNextEvent`, and the cursor task samples the hardware button, which is up. `mouse_drag` on 68k patches `Button`, `StillDown`, `WaitMouseUp`, and `GetMouse` until the gesture ends, and moves the pointer from a Time Manager task that is already running when the mouse-down is delivered. TextEdit does not yield inside its tracking loop. The patches are removed when the gesture ends, on quit, and if the post fails. `VIA mouse` or `VIA filter` means the gesture was posted. `mouse_drag` uses at most 32 segments. Modifier keys are event bits, not keymap holds, and option characters are not translated through the KCHR. The trap stubs are a 136-byte system-heap block kept for the process.
+- `get_clipboard` and `set_clipboard` use the desk scrap only. An application that does not copy its private scrap on suspend will not show that text. The Clipboard file is read when `InfoScrap` says the scrap is on disk. TEXT is capped at 16383 bytes. `set_clipboard` takes one TD1 argument, at most 255 bytes, with no embedded NUL. A failed `PutScrap` leaves the scrap cleared. On System 7 the commands briefly bring Trapdoor forward and then switch back.
 - The `jGNEFilter` block is left in the system heap on quit (a few hundred bytes until restart).
 - If a future PowerPC system calls `jGNEFilter` with native code, this 68000 filter will not run. System 7.5 does not do that.
 - M2, the INIT form, is not built.
@@ -211,4 +260,4 @@ An earlier 68k build was exercised on Snow's Mac IIx (640x480, 1-bit, 8 MB): HEL
 
 ## Credits
 
-Trapdoor uses [Retro68](https://github.com/autc04/Retro68) and nilLib's TD1, PackBits, MacTCP, and screen-sample modules. The front-window sample, the menu and dialog sample, the Cursor Device clicks, and the screenshot step, mono cut, and screen signature are adapted from Sprout. See `THIRD-PARTY`. MacTCP structure layouts follow Apple's public interfaces.
+Trapdoor uses [Retro68](https://github.com/autc04/Retro68) and nilLib's TD1, PackBits, MacTCP, and screen-sample modules. The front-window sample, the menu and dialog sample, the Cursor Device clicks and drag, the TEXT scrap, and the screenshot step, mono cut, and screen signature are adapted from Sprout. See `THIRD-PARTY`. MacTCP structure layouts follow Apple's public interfaces.

@@ -511,6 +511,20 @@ def self_test():
     assert b"SIG 56c61765" in body
     body, png = prepare_command(b"wait_for_screen_change TIMEOUT=9 SIG=aabbccdd")
     assert b"TIMEOUT 9" in body and b"SIG aabbccdd" in body
+    body, png = prepare_command(b"mouse_drag 10 20 30 40 8")
+    assert body.lower().startswith(b"mouse_drag 10 20 30 40 8")
+    body, png = prepare_command(b"key a CMD")
+    assert body.lower().startswith(b"key a cmd")
+    body, png = prepare_command(b"key s CMD SHIFT OPT CTRL")
+    assert b"CMD" in body and b"SHIFT" in body and b"OPT" in body and b"CTRL" in body
+    body, png = prepare_command(b'type_text "hello"')
+    assert body.lower().startswith(b"type_text hello")
+    body, png = prepare_command(b'type_text "say \\"hi\\"" CMD')
+    assert b"type_text " in body.lower() and b"CMD" in body
+    body, png = prepare_command(b'set_clipboard "hello world"')
+    assert body.lower().startswith(b"set_clipboard ") and b'"hello world"' in body
+    body, png = prepare_command(b"get_clipboard")
+    assert body.lower().startswith(b"get_clipboard")
     enc, used = packbits_decode(bytes([0xFC, 0x41]), 5)
     assert enc == b"AAAAA" and used == 2
     enc, used = packbits_decode(bytes([2, 65, 66, 67]), 3)
@@ -558,6 +572,48 @@ def self_test():
     assert read_png_rgb(write_path)[2] == b"\x00\x00\xff"
     header = _parse_header([b"TD1 4 OK 0 pong", b"AGENT Trapdoor"])
     assert header["ok"] and header["seq"] == 4 and header["keys"]["AGENT"] == "Trapdoor"
+
+    def parse_bytes(blob):
+        pair = socket.socketpair()
+        a, b = pair
+        try:
+            b.sendall(blob)
+            b.shutdown(socket.SHUT_WR)
+            return read_reply(a, time.time() + 2)
+        finally:
+            a.close()
+            b.close()
+
+    # BYTES is the count. LEN is only the body marker, after the keys.
+    reply, body = parse_bytes(
+        b"TD1 3 OK 0 get_clipboard\r"
+        b"BYTES 9\rTYPE TEXT\rWHERE mem\r"
+        b"LEN 9\r"
+        b"from host.\r")
+    assert reply["ok"] and reply["seq"] == 3 and reply["text"] == "get_clipboard"
+    assert reply["keys"]["BYTES"] == "9"
+    assert reply["keys"]["TYPE"] == "TEXT" and reply["keys"]["WHERE"] == "mem"
+    assert "LEN" not in reply["keys"]
+    assert body == b"from host"
+    # Empty scrap: no LEN line at all.
+    reply, body = parse_bytes(
+        b"TD1 4 OK 0 get_clipboard\r"
+        b"BYTES 0\rTYPE NONE\rWHERE none\r.\r")
+    assert body == b"" and reply["keys"]["BYTES"] == "0"
+    assert reply["keys"]["TYPE"] == "NONE" and reply["keys"]["WHERE"] == "none"
+    assert "LEN" not in reply["keys"]
+    # set_clipboard has BYTES and no body. A LEN key here would swallow TYPE.
+    reply, body = parse_bytes(
+        b"TD1 5 OK 0 set_clipboard\rBYTES 4\rTYPE TEXT\r.\r")
+    assert body == b"" and reply["keys"]["BYTES"] == "4"
+    assert reply["keys"]["TYPE"] == "TEXT"
+    # A CR inside the body is payload, not a header line.
+    reply, body = parse_bytes(
+        b"TD1 6 OK 0 get_clipboard\r"
+        b"BYTES 5\rTYPE TEXT\rWHERE file\r"
+        b"LEN 5\r"
+        b"ab\rcd.\r")
+    assert body == b"ab\rcd" and reply["keys"]["WHERE"] == "file"
     print("self-test ok")
     return 0
 

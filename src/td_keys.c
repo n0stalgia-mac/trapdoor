@@ -154,6 +154,81 @@ static int named(unsigned char code, unsigned char ch, int extra,
     return 0;
 }
 
+static unsigned char shift_char(unsigned char ch)
+{
+    if (ch >= 'a' && ch <= 'z') return (unsigned char)(ch - 'a' + 'A');
+    switch (ch) {
+    case '1': return '!';
+    case '2': return '@';
+    case '3': return '#';
+    case '4': return '$';
+    case '5': return '%';
+    case '6': return '^';
+    case '7': return '&';
+    case '8': return '*';
+    case '9': return '(';
+    case '0': return ')';
+    case '-': return '_';
+    case '=': return '+';
+    case '[': return '{';
+    case ']': return '}';
+    case '\\': return '|';
+    case ';': return ':';
+    case '\'': return '"';
+    case '`': return '~';
+    case ',': return '<';
+    case '.': return '>';
+    case '/': return '?';
+    default: return 0;
+    }
+}
+
+int td_mod_bit(const char *name, int *bit)
+{
+    char buf[16];
+    int i;
+    if (!name || !name[0] || !bit) return -1;
+    for (i = 0; name[i]; i++) {
+        char c = name[i];
+        if (i >= (int)sizeof buf - 1) return -1;
+        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        buf[i] = c;
+    }
+    buf[i] = 0;
+    if (eq(buf, "cmd") || eq(buf, "command")) {
+        *bit = TD_MOD_CMD;
+        return 0;
+    }
+    if (eq(buf, "shift")) {
+        *bit = TD_MOD_SHIFT;
+        return 0;
+    }
+    if (eq(buf, "opt") || eq(buf, "option")) {
+        *bit = TD_MOD_OPT;
+        return 0;
+    }
+    if (eq(buf, "ctrl") || eq(buf, "control")) {
+        *bit = TD_MOD_CTRL;
+        return 0;
+    }
+    if (eq(buf, "caps") || eq(buf, "capslock")) {
+        *bit = TD_MOD_CAPS;
+        return 0;
+    }
+    return -1;
+}
+
+void td_key_extra(unsigned char *ch, int *mods, int extra)
+{
+    unsigned char shifted;
+    if (!ch || !mods || !extra) return;
+    if ((extra & TD_MOD_SHIFT) && (*mods & TD_MOD_SHIFT) == 0) {
+        shifted = shift_char(*ch);
+        if (shifted) *ch = shifted;
+    }
+    *mods |= extra;
+}
+
 int td_key_name(const char *name, unsigned char *code, unsigned char *ch, int *mods)
 {
     char buf[32];

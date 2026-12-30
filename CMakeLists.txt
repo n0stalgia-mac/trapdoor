@@ -18,6 +18,7 @@ add_application(Trapdoor
     ${NILLIB}/src/mac/nl_tm.c
     ${NILLIB}/src/mac/nl_front.c
     ${NILLIB}/src/mac/nl_crsr.c
+    ${NILLIB}/src/mac/nl_scrap.c
     ${NILLIB}/src/mac/nl_ui.c
     TYPE "APPL"
     CREATOR "TrDr"

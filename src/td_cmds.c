@@ -7,6 +7,7 @@
 #include "td_shot.h"
 #include "nillib/nl_crsr.h"
 #include "nillib/nl_front.h"
+#include "nillib/nl_scrap.h"
 #include "nillib/nl_ui.h"
 
 #include <string.h>
@@ -882,17 +883,35 @@ static void cmd_move(const Td1View *req, TdReply *rep)
     report_drops(rep);
 }
 
+static int parse_mods(const Td1View *req, int from, int *extra)
+{
+    int i;
+    if (!extra) return -1;
+    *extra = 0;
+    if (!req || from < 0) return -1;
+    for (i = from; i < req->nargs; i++) {
+        int bit = 0;
+        if (td_mod_bit(req->args[i], &bit) != 0) return -1;
+        *extra |= bit;
+    }
+    return 0;
+}
+
 static void cmd_key(const Td1View *req, TdReply *rep)
 {
     unsigned char code = 0;
     unsigned char ch = 0;
     int mods = 0;
+    int extra = 0;
     long msg;
     long when;
-    if (req->nargs != 1 || td_key_name(req->args[0], &code, &ch, &mods) != 0) {
+    if (!req || req->nargs < 1 || req->nargs > 6 ||
+        td_key_name(req->args[0], &code, &ch, &mods) != 0 ||
+        parse_mods(req, 1, &extra) != 0) {
         td_reply_err(rep, TD1_ERR_SYNTAX, "key");
         return;
     }
+    td_key_extra(&ch, &mods, extra);
     if (need_input(rep, 2)) return;
     note_input();
     msg = key_message(code, ch);
@@ -904,30 +923,33 @@ static void cmd_key(const Td1View *req, TdReply *rep)
     report_drops(rep);
 }
 
-static void cmd_type(const Td1View *req, TdReply *rep)
+static void cmd_type(const Td1View *req, TdReply *rep, const char *what)
 {
     const char *text;
+    int extra = 0;
     int n;
     int i;
     unsigned char code[kTypeMax];
     unsigned char ch[kTypeMax];
     int mods[kTypeMax];
     long when;
-    if (req->nargs != 1) {
-        td_reply_err(rep, TD1_ERR_SYNTAX, "type");
+    if (!what) what = "type";
+    if (!req || req->nargs < 1 || req->nargs > 6 || parse_mods(req, 1, &extra) != 0) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, what);
         return;
     }
     text = req->args[0];
     n = (int)strlen(text);
     if (n > kTypeMax) {
-        td_reply_err(rep, TD1_ERR_TOOBIG, "type");
+        td_reply_err(rep, TD1_ERR_TOOBIG, what);
         return;
     }
     for (i = 0; i < n; i++) {
         if (td_key_char((unsigned char)text[i], &code[i], &ch[i], &mods[i]) != 0) {
-            td_reply_err(rep, TD1_ERR_UNAVAIL, "type");
+            td_reply_err(rep, TD1_ERR_UNAVAIL, what);
             return;
         }
+        td_key_extra(&ch[i], &mods[i], extra);
     }
     if (need_input(rep, n * 2)) return;
     note_input();
@@ -938,7 +960,7 @@ static void cmd_type(const Td1View *req, TdReply *rep)
         td_input_post(keyUp, msg, when, 0, 0, mods[i], TD_TO_FRONT);
     }
     if (wait_posted(rep)) return;
-    td_reply_ok(rep, "type");
+    td_reply_ok(rep, what);
     report_drops(rep);
 }
 
@@ -1820,6 +1842,204 @@ static void cmd_wait_dialog(const Td1View *req, TdReply *rep)
     }
 }
 
+static void cmd_mouse_drag(const Td1View *req, TdReply *rep)
+{
+    int x1;
+    int y1;
+    int x2;
+    int y2;
+    int steps = 12;
+    int err;
+    int rc;
+    if (!req || (req->nargs != 4 && req->nargs != 5)) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "mouse_drag");
+        return;
+    }
+    if (parse_int(req->args[0], &x1) || parse_int(req->args[1], &y1) ||
+        parse_int(req->args[2], &x2) || parse_int(req->args[3], &y2)) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "mouse_drag");
+        return;
+    }
+    if (req->nargs == 5 && parse_int(req->args[4], &steps)) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "mouse_drag");
+        return;
+    }
+    if (steps < 1 || steps > 32) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "mouse_drag");
+        return;
+    }
+    td_input_pump();
+    if (td_input_pending() > 0) {
+        td_reply_err(rep, TD1_ERR_BUSY, "busy");
+        return;
+    }
+    if (nl_crsr_present()) {
+        note_input();
+        err = nl_crsr_drag_steps(x1, y1, x2, y2, steps, yield_cb, NULL);
+        if (err == 0) {
+            td_reply_ok(rep, "mouse_drag");
+            td_reply_key(rep, "VIA", "crsr");
+            key_i(rep, "STEPS", steps);
+            report_drops(rep);
+            return;
+        }
+        if (err != -1) {
+            reply_os(rep, err, "mouse_drag");
+            report_drops(rep);
+            return;
+        }
+        g_dirty = 0;
+    }
+    if (need_input(rep, 2)) return;
+    rc = nl_ui_drag_begin(x1, y1, x2, y2, steps);
+    if (rc == -2) {
+        td_reply_err(rep, TD1_ERR_BUSY, "busy");
+        return;
+    }
+    if (rc != 0) {
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "no drag");
+        return;
+    }
+    note_input();
+    if (td_input_post(mouseDown, 0, (long)TickCount(), y1, x1, 0, TD_TO_FRONT | TD_HOLD) != 0) {
+        nl_ui_drag_finish(yield_cb, NULL);
+        td_reply_err(rep, TD1_ERR_TOOBIG, "mouse_drag");
+        return;
+    }
+    /* TextEdit tracks inside the mouse-down and does not yield. go has
+       to be set first, or the pointer stays put until that loop returns. */
+    nl_ui_drag_go();
+    if (wait_posted(rep)) {
+        nl_ui_drag_finish(yield_cb, NULL);
+        return;
+    }
+    if (nl_ui_drag_finish(yield_cb, NULL) != 0) {
+        td_reply_err(rep, TD1_ERR_TIMEOUT, "dropped");
+        report_drops(rep);
+        return;
+    }
+    if (td_input_post(mouseUp, 0, (long)TickCount(), y2, x2, TD_MOD_BTN, TD_TO_FRONT) != 0) {
+        td_reply_err(rep, TD1_ERR_TOOBIG, "mouse_drag");
+        return;
+    }
+    if (wait_posted(rep)) return;
+    td_reply_ok(rep, "mouse_drag");
+    td_reply_key(rep, "VIA", "filter");
+    key_i(rep, "STEPS", steps);
+    report_drops(rep);
+}
+
+/* On System 7 the front application keeps a private scrap until it is
+   suspended. Bring Trapdoor forward so that application writes the desk
+   scrap, then restore it. System 6 has one application and no switch. */
+static int scrap_begin(ProcessSerialNumber *prev, int *switched)
+{
+    ProcessSerialNumber me;
+    int i;
+    *switched = 0;
+    if (!nl_process_mgr()) return 0;
+    if (GetFrontProcess(prev) != noErr || GetCurrentProcess(&me) != noErr)
+        return -1;
+    if (psn_eq(prev, &me)) return 0;
+    if (SetFrontProcess(&me) != noErr) return -1;
+    *switched = 1;
+    for (i = 0; i < 45; i++) {
+        ProcessSerialNumber now;
+        td_app_yield();
+        if (GetFrontProcess(&now) == noErr && psn_eq(&now, &me)) {
+            td_app_yield();
+            td_app_yield();
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void scrap_end(ProcessSerialNumber *prev, int switched)
+{
+    int i;
+    if (!switched || !prev) return;
+    if (SetFrontProcess(prev) != noErr) return;
+    for (i = 0; i < 45; i++) {
+        ProcessSerialNumber now;
+        td_app_yield();
+        if (GetFrontProcess(&now) == noErr && psn_eq(&now, prev)) {
+            td_app_yield();
+            return;
+        }
+    }
+}
+
+static const char *where_name(int where)
+{
+    if (where > 0) return "mem";
+    if (where == 0) return "file";
+    return "none";
+}
+
+static void cmd_get_clipboard(TdReply *rep)
+{
+    ProcessSerialNumber prev;
+    int switched = 0;
+    int where = -1;
+    int text = 0;
+    int n = 0;
+    int err;
+    if (scrap_begin(&prev, &switched) != 0) {
+        scrap_end(&prev, switched);
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "no sync");
+        return;
+    }
+    err = nl_scrap_get(g_body, kListCap - 1, &n, &where, &text);
+    scrap_end(&prev, switched);
+    if (err == 1) {
+        td_reply_err(rep, TD1_ERR_TOOBIG, "get_clipboard");
+        return;
+    }
+    if (err < 0) {
+        reply_os(rep, err, "get_clipboard");
+        return;
+    }
+    td_reply_ok(rep, "get_clipboard");
+    key_i(rep, "BYTES", n);
+    td_reply_key(rep, "TYPE", text ? "TEXT" : "NONE");
+    td_reply_key(rep, "WHERE", where_name(where));
+    if (n > 0) {
+        g_body[n] = 0;
+        rep->body = g_body;
+        rep->body_len = n;
+    }
+}
+
+static void cmd_set_clipboard(const Td1View *req, TdReply *rep)
+{
+    ProcessSerialNumber prev;
+    int switched = 0;
+    int n;
+    int err;
+    const char *text;
+    if (!req || req->nargs != 1) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "set_clipboard");
+        return;
+    }
+    text = req->args[0];
+    n = (int)strlen(text);
+    if (scrap_begin(&prev, &switched) != 0) {
+        scrap_end(&prev, switched);
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "no sync");
+        return;
+    }
+    err = nl_scrap_put(text, n);
+    scrap_end(&prev, switched);
+    if (err != 0) {
+        reply_os(rep, err, "set_clipboard");
+        return;
+    }
+    td_reply_ok(rep, "set_clipboard");
+    key_i(rep, "BYTES", n);
+    td_reply_key(rep, "TYPE", n > 0 ? "TEXT" : "NONE");
+}
+
 void td_hello_fill(void *ctx, TdReply *rep)
 {
     TdApp *app = (TdApp *)ctx;
@@ -1870,8 +2090,14 @@ int td_dispatch(void *ctx, const Td1View *req, TdReply *rep)
     else if (td_eq(req->cmd, "click_control")) cmd_click_control(req, rep);
     else if (td_eq(req->cmd, "click")) cmd_click(req, rep);
     else if (td_eq(req->cmd, "move")) cmd_move(req, rep);
+    else if (td_eq(req->cmd, "mouse_drag")) cmd_mouse_drag(req, rep);
     else if (td_eq(req->cmd, "key")) cmd_key(req, rep);
-    else if (td_eq(req->cmd, "type")) cmd_type(req, rep);
+    else if (td_eq(req->cmd, "type")) cmd_type(req, rep, "type");
+    else if (td_eq(req->cmd, "type_text")) cmd_type(req, rep, "type_text");
+    else if (td_eq(req->cmd, "get_clipboard")) {
+        if (req->nargs != 0) td_reply_err(rep, TD1_ERR_SYNTAX, "get_clipboard");
+        else cmd_get_clipboard(rep);
+    } else if (td_eq(req->cmd, "set_clipboard")) cmd_set_clipboard(req, rep);
     else if (td_eq(req->cmd, "screenshot")) {
         TdShotIn in;
         memset(&in, 0, sizeof in);

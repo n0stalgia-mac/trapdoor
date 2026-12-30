@@ -21,6 +21,14 @@ int td_key_name(const char *name, unsigned char *code, unsigned char *ch, int *m
 /* 0 when ch can be typed on a US keyboard. */
 int td_key_char(unsigned char ch, unsigned char *code, unsigned char *out_ch, int *mods);
 
+/* 0 when name is a modifier word. *bit is one TD_MOD_ value.
+   Accepted: cmd, command, shift, opt, option, ctrl, control, caps, capslock. */
+int td_mod_bit(const char *name, int *bit);
+
+/* OR extra modifier bits onto a key. SHIFT changes an unshifted US
+   letter or symbol. CMD, OPT, CTRL, and CAPS leave the character alone. */
+void td_key_extra(unsigned char *ch, int *mods, int extra);
+
 #ifdef __cplusplus
 }
 #endif
