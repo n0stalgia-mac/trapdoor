@@ -411,6 +411,52 @@ HD:Text/Doc Readers<0x7F>:SimpleText v1.1.1
 
 Put the path in a `--script` file as raw MacRoman. A shell single-quoted `\u007f` is six characters, not that byte.
 
+## MCP server
+
+`host/trapdoor_mcp.py` is a Model Context Protocol server on standard input and output. It is Python 3 and uses only the standard library. Messages are newline-delimited JSON-RPC. A `Content-Length` frame is accepted as well, and the reply uses the same framing. Logs go to stderr. stdout is reserved for MCP messages.
+
+The tool names follow Sprout where Trapdoor has that command. Each `tools/call` becomes a TD1 command through `host/trapdoor_client.py`. The result text is the TD1 status line, the reply keys, and the body. `screenshot` also returns a PNG image when the pixels decode.
+
+The Mac connection stays open across calls. If it drops before a command frame is sent, that call connects again and is tried once. If the frame was sent and the reply is lost, the call returns an error and the next call opens a new connection. A click or a key is not sent twice.
+
+Wait for the Mac to dial out:
+
+```
+python3 host/trapdoor_mcp.py --listen 7177
+```
+
+Connect to an agent that is listening:
+
+```
+python3 host/trapdoor_mcp.py --connect 192.168.1.20:7177
+```
+
+`--token` defaults to `trapdoor`. `--timeout` is seconds for one reply and for the reverse-mode accept. The default is 30. A 60-second wait needs a longer timeout. The same settings can come from the environment: `TRAPDOOR_CONNECT` (`host:port`), `TRAPDOOR_HOST` with `TRAPDOOR_PORT` (port defaults to 7177), `TRAPDOOR_LISTEN`, `TRAPDOOR_TOKEN`, and `TRAPDOOR_TIMEOUT`. A flag overrides the environment. `--listen` and `--connect` together are an error.
+
+```
+python3 host/trapdoor_mcp.py --self-test
+```
+
+`--self-test` checks `initialize`, `tools/list`, and `tools/call` with a fake Mac. `make test` runs it.
+
+A client sends `initialize`, then the notification `notifications/initialized`, then `tools/list` and `tools/call`. The JSON-RPC method `ping` does not call the Mac. The tool named `ping` does. `download_file` and `upload_file` take an HFS `path`. `local_path` is a host file and follows the host client's `@` rules: a name ending in `.bin` that is MacBinary II keeps both forks, and any other file is the data fork. `upload_file` also accepts base64 `data`. One call is the whole file. The wrapper sends the 4096-byte chunks. `file_type`, `creator`, `flags`, and `rsrc` are the host client's encode hints. `overwrite` must be true to replace a file.
+
+An MCP client can launch it with the working directory set to this repository:
+
+```json
+{
+  "mcpServers": {
+    "trapdoor": {
+      "command": "python3",
+      "args": ["host/trapdoor_mcp.py", "--listen", "7177"],
+      "env": {"TRAPDOOR_TOKEN": "trapdoor", "TRAPDOOR_TIMEOUT": "90"}
+    }
+  }
+}
+```
+
+Use an absolute path for `args` when the client does not start in the repository. `get_front_state` is the Trapdoor `front_state` sample. Menus, controls, and dialog text are their own tools. Timeouts on the wire are seconds. `timeout_ms` is converted and capped at 60. `execute_applescript` runs to completion. `launch` and `launch_app` take an HFS path.
+
 ## Build
 
 `make test` does not need Retro68. `make 68k` and `make ppc` need a Retro68 toolchain and nilLib (TD1 framing, PackBits, and the MacTCP listen/reverse helper). Both paths are overridable. Nothing in the build requires a particular absolute directory.

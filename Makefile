@@ -12,6 +12,7 @@ all: test 68k ppc
 test: tests/test_host
 	./tests/test_host
 	python3 host/trapdoor_client.py --self-test
+	python3 host/trapdoor_mcp.py --self-test
 
 tests/test_host: tests/test_host.c src/td_session.c src/td_keys.c src/td_session.h src/td_keys.h \
 		$(NILLIB)/src/td1/td1.c $(NILLIB)/src/packbits/packbits.c \
