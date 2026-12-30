@@ -9,11 +9,17 @@ argument. KEY=value tokens become TD1 key lines
 (screenshot FMT=raw STEP=2 MAXW=320 MONO=1, or
 wait_for_screen_change TIMEOUT=5 SIG=0123abcd).
 
-Paths are MacRoman. A Unicode code point below 256 that MacRoman cannot
-encode is sent as that byte, so U+0083 is the byte 0x83.
+An @path on download_file or upload_file is a host file. The client
+chunks MacBinary II. It sends OFFSET, LENGTH, TOTAL, and OVERWRITE.
+TYPE, CREATOR, FLAGS, and RSRC are host-only encode hints.
+
+Paths on the wire are MacRoman. A Unicode code point below 256 that
+MacRoman cannot encode is sent as that byte, so U+0083 is the byte 0x83.
 """
 
 import argparse
+import binascii
+import os
 import socket
 import struct
 import sys
@@ -90,7 +96,29 @@ def tokenize(line):
     return toks
 
 
-def prepare_command(line):
+def assemble_command(cmd, args, keys, body=None):
+    """Command line, key lines, optional length-prefixed body, and the dot.
+
+    A key named LEN is refused. LEN on the wire is only the body marker.
+    """
+    for key, _val in keys:
+        if key.upper() == b"LEN":
+            raise ProtoError("LEN is the body marker")
+    parts = [quote_arg(cmd)]
+    for arg in args:
+        parts.append(quote_arg(arg))
+    out = b" ".join(parts) + b"\r"
+    for key, val in keys:
+        out += key + b" " + val + b"\r"
+    if body is not None:
+        payload = bytes(body)
+        out += b"LEN %d\r" % len(payload)
+        out += payload
+    out += b".\r"
+    return out
+
+
+def prepare_command(line, body=None):
     """Return (wire_without_prefix, png_path or None)."""
     toks = tokenize(line.strip())
     if not toks:
@@ -108,14 +136,7 @@ def prepare_command(line):
     png = None
     if cmd.lower() == b"screenshot" and args and args[-1].lower().endswith(b".png"):
         png = args.pop()
-    parts = [quote_arg(cmd)]
-    for a in args:
-        parts.append(quote_arg(a))
-    body = b" ".join(parts) + b"\r"
-    for k, v in keys:
-        body += k + b" " + v + b"\r"
-    body += b".\r"
-    return body, png
+    return assemble_command(cmd, args, keys, body), png
 
 
 def packbits_decode(src, dst_len):
@@ -364,6 +385,491 @@ def log_write(path, text):
             f.write("\n")
 
 
+MBIN_HDR = 128
+MBIN_MAX = 128 * 1024 * 1024
+MBIN_STREAM_MAX = MBIN_HDR + MBIN_MAX + 254
+CHUNK = 4096
+
+# Shell words after a file command belong to that command until the next
+# one of these. A path that contains a colon, or an @ file, is not a command.
+COMMANDS = {
+    "ping", "caps", "about", "status", "ls", "vols", "launch", "apps",
+    "activate_app", "open_document", "quit_app", "send_appleevent",
+    "front", "windows", "front_window", "front_state", "menus",
+    "menu_items", "menu_select", "dialog_text", "controls", "click_control",
+    "click", "move", "mouse_drag", "key", "type", "type_text",
+    "get_clipboard", "set_clipboard", "screenshot", "screen_sig",
+    "wait_for_screen_change", "wait_for_dialog", "wait_for_process",
+    "wait_for_window", "bye", "get_file_info", "download_file",
+    "upload_file", "create_folder", "copy_file", "delete_file",
+}
+
+
+def mbin_pad(n):
+    return (-int(n)) & 127
+
+
+def mbin_layout(data_len, rsrc_len):
+    data_at = MBIN_HDR
+    data_end = MBIN_HDR + data_len
+    rsrc_at = data_end + mbin_pad(data_len)
+    rsrc_end = rsrc_at + rsrc_len
+    total = rsrc_end + mbin_pad(rsrc_len)
+    return data_at, data_end, rsrc_at, rsrc_end, total
+
+
+def mbin_forks_ok(data_len, rsrc_len):
+    if data_len > MBIN_MAX or rsrc_len > MBIN_MAX - data_len:
+        return False
+    return True
+
+
+def mbin_total_ok(data_len, rsrc_len, total):
+    if not mbin_forks_ok(data_len, rsrc_len):
+        return False
+    minimum = MBIN_HDR + data_len
+    if rsrc_len:
+        minimum += mbin_pad(data_len) + rsrc_len
+    if total < minimum:
+        return False
+    if total - minimum > mbin_pad(minimum):
+        return False
+    return True
+
+
+def _store16(buf, off, value):
+    u = value & 0xFFFF
+    buf[off] = (u >> 8) & 0xFF
+    buf[off + 1] = u & 0xFF
+
+
+def _load16s(buf, off):
+    u = (buf[off] << 8) | buf[off + 1]
+    if u & 0x8000:
+        return u - 65536
+    return u
+
+
+def macbinary_encode(name, data, rsrc, typ, creator, flags=0, vpos=0, hpos=0,
+                      fldr=0, locked=0, created=0, modified=0):
+    """MacBinary II stream. name, typ, and creator are raw bytes."""
+    if isinstance(name, str):
+        name = to_mac(name)
+    if isinstance(data, str):
+        data = to_mac(data)
+    if isinstance(rsrc, str):
+        rsrc = to_mac(rsrc)
+    if isinstance(typ, str):
+        typ = to_mac(typ)
+    if isinstance(creator, str):
+        creator = to_mac(creator)
+    if not 1 <= len(name) <= 31 or b"\x00" in name:
+        raise ProtoError("name")
+    if len(typ) != 4 or len(creator) != 4:
+        raise ProtoError("type")
+    if not 0 <= int(flags) <= 65535:
+        raise ProtoError("flags")
+    if not mbin_forks_ok(len(data), len(rsrc)):
+        raise ProtoError("too big")
+    hdr = bytearray(MBIN_HDR)
+    hdr[1] = len(name)
+    hdr[2:2 + len(name)] = name
+    hdr[65:69] = typ
+    hdr[69:73] = creator
+    hdr[73] = (int(flags) >> 8) & 0xFF
+    hdr[101] = int(flags) & 0xFF
+    _store16(hdr, 75, int(vpos))
+    _store16(hdr, 77, int(hpos))
+    _store16(hdr, 79, int(fldr))
+    hdr[81] = 1 if locked else 0
+    hdr[83:87] = struct.pack(">I", len(data))
+    hdr[87:91] = struct.pack(">I", len(rsrc))
+    hdr[91:95] = struct.pack(">I", int(created) & 0xFFFFFFFF)
+    hdr[95:99] = struct.pack(">I", int(modified) & 0xFFFFFFFF)
+    hdr[122] = 129
+    hdr[123] = 129
+    crc = binascii.crc_hqx(bytes(hdr[:124]), 0) & 0xFFFF
+    hdr[124] = (crc >> 8) & 0xFF
+    hdr[125] = crc & 0xFF
+    return (bytes(hdr) + bytes(data) + (b"\x00" * mbin_pad(len(data))) +
+            bytes(rsrc) + (b"\x00" * mbin_pad(len(rsrc))))
+
+
+def macbinary_decode(blob):
+    """Return (info, data_fork, resource_fork). Raises ProtoError."""
+    if len(blob) < MBIN_HDR:
+        raise ProtoError("macbinary")
+    hdr = blob[:MBIN_HDR]
+    if hdr[0] != 0:
+        raise ProtoError("macbinary")
+    n = hdr[1]
+    if n < 1 or n > 63:
+        raise ProtoError("macbinary")
+    if hdr[74] != 0 or hdr[82] != 0:
+        raise ProtoError("macbinary")
+    if hdr[99] != 0 or hdr[100] != 0:
+        raise ProtoError("macbinary")
+    if hdr[120] != 0 or hdr[121] != 0:
+        raise ProtoError("macbinary")
+    if hdr[122] != 129 or hdr[123] != 129:
+        raise ProtoError("macbinary")
+    crc = binascii.crc_hqx(hdr[:124], 0) & 0xFFFF
+    if hdr[124] != ((crc >> 8) & 0xFF) or hdr[125] != (crc & 0xFF):
+        raise ProtoError("macbinary")
+    if b"\x00" in hdr[2:2 + n]:
+        raise ProtoError("macbinary")
+    data_len = struct.unpack(">I", hdr[83:87])[0]
+    rsrc_len = struct.unpack(">I", hdr[87:91])[0]
+    if not mbin_total_ok(data_len, rsrc_len, len(blob)):
+        raise ProtoError("macbinary")
+    data_at, data_end, rsrc_at, rsrc_end, _total = mbin_layout(data_len, rsrc_len)
+    data = blob[data_at:data_end]
+    rsrc = blob[rsrc_at:rsrc_end] if rsrc_len else b""
+    if len(data) != data_len or len(rsrc) != rsrc_len:
+        raise ProtoError("macbinary")
+    info = {
+        "name": hdr[2:2 + n],
+        "type": hdr[65:69],
+        "creator": hdr[69:73],
+        "flags": (hdr[73] << 8) | hdr[101],
+        "vpos": _load16s(hdr, 75),
+        "hpos": _load16s(hdr, 77),
+        "fldr": _load16s(hdr, 79) & 0xFFFF,
+        "locked": 1 if hdr[81] else 0,
+        "data_len": data_len,
+        "rsrc_len": rsrc_len,
+        "created": struct.unpack(">I", hdr[91:95])[0],
+        "modified": struct.unpack(">I", hdr[95:99])[0],
+    }
+    return info, data, rsrc
+
+
+def mac_leaf(path):
+    leaf = b""
+    for part in path.split(b":"):
+        if part:
+            leaf = part
+    if not leaf or len(leaf) > 31 or b"\x00" in leaf:
+        raise ProtoError("name")
+    return leaf
+
+
+def _script_text(raw):
+    if isinstance(raw, bytes):
+        return raw.decode("latin-1"), True
+    return raw, False
+
+
+def _wire_bytes(text, script):
+    if script:
+        return text.encode("latin-1")
+    return to_mac(text)
+
+
+def _host_path(text, script):
+    if script:
+        return text.encode("latin-1").decode("utf-8", "surrogateescape")
+    return text
+
+
+def tokenize_str(line):
+    toks = []
+    i = 0
+    n = len(line)
+    while i < n:
+        while i < n and line[i] in ("\t", " "):
+            i += 1
+        if i >= n:
+            break
+        if line[i] == '"':
+            i += 1
+            buf = []
+            while i < n and line[i] != '"':
+                if line[i] == "\\" and i + 1 < n:
+                    i += 1
+                buf.append(line[i])
+                i += 1
+            if i < n and line[i] == '"':
+                i += 1
+            toks.append("".join(buf))
+        else:
+            j = i
+            while j < n and line[j] not in ("\t", " "):
+                j += 1
+            toks.append(line[i:j])
+            i = j
+    return toks
+
+
+def quote_token(text):
+    if text and not any(ord(c) <= 32 or c in '"\\' for c in text):
+        return text
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _is_command_token(tok):
+    if not tok or any(c.isspace() for c in tok):
+        return False
+    if tok.startswith("@") or "=" in tok or ":" in tok:
+        return False
+    return tok.lower() in COMMANDS
+
+
+def group_argv(args):
+    """Join shell words of one file command. Other words stay separate."""
+    out = []
+    i = 0
+    while i < len(args):
+        word = args[i]
+        if any(c.isspace() for c in word):
+            out.append(word)
+            i += 1
+            continue
+        if word.lower() in ("download_file", "upload_file", "get_file_info",
+                            "create_folder", "copy_file", "delete_file"):
+            j = i + 1
+            while j < len(args) and not _is_command_token(args[j]):
+                j += 1
+            out.append(" ".join(quote_token(args[k]) for k in range(i, j)))
+            i = j
+            continue
+        out.append(word)
+        i += 1
+    return out
+
+
+def plan_transfer(raw):
+    """Describe an @ download or upload. None when the line is a raw command.
+
+    The local path is not part of the wire text. OFFSET, TOTAL, and LENGTH
+    on an @ transfer are refused: the client owns the chunks.
+    """
+    text, script = _script_text(raw)
+    toks = tokenize_str(text.strip())
+    if not toks:
+        return None
+    cmd = toks[0].lower()
+    if cmd not in ("download_file", "upload_file"):
+        return None
+    if not any(tok.startswith("@") for tok in toks[1:]):
+        return None
+    args = []
+    keys = []
+    local = None
+    for tok in toks[1:]:
+        if tok.startswith("@"):
+            if local is not None:
+                raise ProtoError("one local path")
+            if len(tok) < 2:
+                raise ProtoError("local path")
+            local = _host_path(tok[1:], script)
+            continue
+        eq = tok.find("=")
+        key = tok[:eq] if eq > 0 else ""
+        if eq > 0 and key.isalpha():
+            keys.append((key, tok[eq + 1:]))
+        else:
+            args.append(tok)
+    if local is None or len(args) != 1:
+        raise ProtoError(cmd)
+    mac = _wire_bytes(args[0], script)
+    extra = []
+    typ = None
+    creator = None
+    flags = None
+    rsrc = None
+    overwrite = False
+    for key, val in keys:
+        name = key.upper()
+        if name in ("OFFSET", "TOTAL", "LENGTH"):
+            raise ProtoError("the host sends " + name)
+        if cmd == "upload_file" and name == "TYPE":
+            typ = _wire_bytes(val, script)
+            if len(typ) != 4:
+                raise ProtoError("type")
+        elif cmd == "upload_file" and name == "CREATOR":
+            creator = _wire_bytes(val, script)
+            if len(creator) != 4:
+                raise ProtoError("creator")
+        elif cmd == "upload_file" and name == "FLAGS":
+            if not val.isdigit() or int(val) > 65535:
+                raise ProtoError("flags")
+            flags = int(val)
+        elif cmd == "upload_file" and name == "RSRC":
+            if not val.startswith("@") or len(val) < 2:
+                raise ProtoError("rsrc")
+            rsrc = _host_path(val[1:], script)
+        elif cmd == "upload_file" and name == "OVERWRITE":
+            if val not in ("0", "1"):
+                raise ProtoError("overwrite")
+            overwrite = val == "1"
+        else:
+            extra.append((_wire_bytes(key, script), _wire_bytes(val, script)))
+    return {
+        "op": "download" if cmd == "download_file" else "upload",
+        "cmd": _wire_bytes(toks[0], script),
+        "mac": mac,
+        "local": local,
+        "extra": extra,
+        "type": typ,
+        "creator": creator,
+        "flags": flags,
+        "rsrc": rsrc,
+        "overwrite": overwrite,
+    }
+
+
+def _read_capped(path, cap):
+    size = os.path.getsize(path)
+    if size > cap:
+        raise ProtoError("too big")
+    with open(path, "rb") as handle:
+        return handle.read()
+
+
+def upload_blob(plan):
+    raw = _read_capped(plan["local"], MBIN_STREAM_MAX)
+    if plan["local"].lower().endswith(".bin"):
+        try:
+            macbinary_decode(raw)
+            return raw
+        except ProtoError:
+            pass
+    rsrc = b""
+    if plan["rsrc"]:
+        rsrc = _read_capped(plan["rsrc"], MBIN_MAX)
+    return macbinary_encode(
+        mac_leaf(plan["mac"]),
+        raw,
+        rsrc,
+        plan["type"] or b"????",
+        plan["creator"] or b"????",
+        flags=0 if plan["flags"] is None else plan["flags"],
+    )
+
+
+def write_download(local, blob):
+    info, data, rsrc = macbinary_decode(blob)
+    if local.lower().endswith(".bin"):
+        with open(local, "wb") as handle:
+            handle.write(blob)
+        return info
+    with open(local, "wb") as handle:
+        handle.write(data)
+    if rsrc:
+        with open(local + ".rsrc", "wb") as handle:
+            handle.write(rsrc)
+    return info
+
+
+def _need_key(keys, name):
+    if name not in keys or keys[name] == "":
+        raise ProtoError("missing " + name)
+    word = keys[name].split()[0]
+    if not word.isdigit():
+        raise ProtoError("bad " + name)
+    return int(word)
+
+
+def _show(head, extra, log_path):
+    print(head + extra)
+    log_write(log_path, head + extra)
+
+
+def _show_reply(reply, body, log_path, note):
+    head = "TD1 %d %s %s %s" % (
+        reply["seq"], "OK" if reply["ok"] else "ERR", reply["code"], reply["text"])
+    extra = ""
+    if note:
+        extra += "\n" + note
+    elif body and b"\x00" in body:
+        extra += "\n[%d body bytes]" % len(body)
+    elif body:
+        extra += "\n" + from_mac(body).replace("\r", "\n")
+    for key, val in reply["keys"].items():
+        extra += "\n  %s %s" % (key, val)
+    _show(head, extra, log_path)
+
+
+def run_transfer(sock, seq, plan, timeout, log_path):
+    """Send one @ transfer. Returns (next_seq, status)."""
+    status = 0
+    if plan["op"] == "download":
+        parts = []
+        offset = 0
+        total = None
+        while True:
+            keys = [(b"OFFSET", b"%d" % offset), (b"LENGTH", b"%d" % CHUNK)]
+            keys.extend(plan["extra"])
+            frame = assemble_command(plan["cmd"], [plan["mac"]], keys)
+            deadline = time.time() + timeout
+            send_frame(sock, seq, frame)
+            reply, chunk = read_reply(sock, deadline)
+            seq += 1
+            _show_reply(reply, chunk, log_path, None)
+            if not reply["ok"]:
+                return seq, 1
+            got = _need_key(reply["keys"], "OFFSET")
+            nbytes = _need_key(reply["keys"], "BYTES")
+            tot = _need_key(reply["keys"], "TOTAL")
+            eof = reply["keys"].get("EOF", "")
+            if got != offset or len(chunk) != nbytes:
+                raise ProtoError("short chunk")
+            if tot > MBIN_STREAM_MAX:
+                raise ProtoError("too big")
+            if total is None:
+                total = tot
+            elif total != tot:
+                raise ProtoError("total changed")
+            if nbytes == 0 and eof != "1":
+                raise ProtoError("empty chunk")
+            parts.append(chunk)
+            offset += nbytes
+            if eof == "1" or offset >= total:
+                break
+        blob = b"".join(parts)
+        if len(blob) != total:
+            raise ProtoError("short download")
+        info = write_download(plan["local"], blob)
+        note = "wrote %s (%d bytes, data %d, resource %d)" % (
+            plan["local"], len(blob), info["data_len"], info["rsrc_len"])
+        _show(note, "", log_path)
+        return seq, status
+    blob = upload_blob(plan)
+    if len(blob) < MBIN_HDR or len(blob) > MBIN_STREAM_MAX:
+        raise ProtoError("size")
+    macbinary_decode(blob)
+    offset = 0
+    ow = b"1" if plan["overwrite"] else b"0"
+    total = len(blob)
+    while offset < total:
+        chunk = blob[offset:offset + CHUNK]
+        keys = [
+            (b"OFFSET", b"%d" % offset),
+            (b"TOTAL", b"%d" % total),
+            (b"OVERWRITE", ow),
+        ]
+        keys.extend(plan["extra"])
+        frame = assemble_command(plan["cmd"], [plan["mac"]], keys, chunk)
+        deadline = time.time() + timeout
+        send_frame(sock, seq, frame)
+        reply, body = read_reply(sock, deadline)
+        seq += 1
+        _show_reply(reply, body, log_path, None)
+        if not reply["ok"]:
+            return seq, 1
+        got = _need_key(reply["keys"], "OFFSET")
+        if got != offset + len(chunk):
+            raise ProtoError("offset")
+        offset += len(chunk)
+        eof = reply["keys"].get("EOF", "")
+        if offset >= total and eof != "1":
+            raise ProtoError("upload incomplete")
+        if eof == "1":
+            break
+    return seq, status
+
+
 def run_commands(sock, token, commands, timeout, log_path, no_bye):
     deadline = time.time() + timeout
     send_frame(sock, 0, b"HELLO " + quote_arg(to_mac(token)) + b"\r.\r")
@@ -379,6 +885,16 @@ def run_commands(sock, token, commands, timeout, log_path, no_bye):
     seq = 1
     sent_bye = False
     for raw in commands:
+        if isinstance(raw, str) and not raw.strip():
+            continue
+        if isinstance(raw, bytes) and not raw.strip():
+            continue
+        plan = plan_transfer(raw)
+        if plan:
+            seq, st = run_transfer(sock, seq, plan, timeout, log_path)
+            if st:
+                status = 1
+            continue
         line = raw if isinstance(raw, bytes) else to_mac(raw)
         if not line.strip():
             continue
@@ -629,6 +1145,133 @@ def self_test():
         b"LEN 5\r"
         b"ab\rcd.\r")
     assert body == b"ab\rcd" and reply["keys"]["WHERE"] == "file"
+
+    # MacBinary II round trip. CRC matches binascii.crc_hqx.
+    # Header bytes are also the C test's golden vector.
+    golden = macbinary_encode(
+        b"Hello", b"A", b"", b"TEXT", b"ttxt",
+        flags=0x8001, vpos=-2, hpos=3, fldr=4, locked=1,
+        created=0x01020304, modified=0x05060708)
+    assert binascii.crc_hqx(golden[:124], 0) == int.from_bytes(golden[124:126], "big")
+    assert golden[:128].hex() == (
+        "000548656c6c6f00000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0054455854747478748000fffe00030004010000000001000000000102030405"
+        "06070800000100000000000000000000000000000000000000008181070c0000"
+    )
+    info, data, rsrc = macbinary_decode(golden)
+    assert data == b"A" and rsrc == b""
+    assert info["name"] == b"Hello" and info["type"] == b"TEXT"
+    assert info["creator"] == b"ttxt" and info["flags"] == 0x8001
+    assert info["vpos"] == -2 and info["hpos"] == 3 and info["fldr"] == 4
+    assert info["locked"] == 1
+    assert info["created"] == 0x01020304 and info["modified"] == 0x05060708
+    assert golden[128:] == b"A" + (b"\x00" * 127)
+    for data_n in (0, 1, 128, 129):
+        for rsrc_n in (0, 1, 200):
+            payload = bytes((i * 3 + 1) & 0xFF for i in range(data_n))
+            fork = bytes((i * 5 + 7) & 0xFF for i in range(rsrc_n))
+            blob = macbinary_encode(
+                b"Round", payload, fork, b"TEXT", b"ttxt",
+                flags=0x2C00, vpos=-1, hpos=8, fldr=9, locked=0,
+                created=100, modified=200)
+            _at, data_end, rsrc_at, rsrc_end, total = mbin_layout(data_n, rsrc_n)
+            assert len(blob) == total
+            assert blob[data_end:rsrc_at] == b"\x00" * (rsrc_at - data_end)
+            assert blob[rsrc_end:] == b"\x00" * (len(blob) - rsrc_end)
+            assert binascii.crc_hqx(blob[:124], 0) == int.from_bytes(blob[124:126], "big")
+            got, d2, r2 = macbinary_decode(blob)
+            assert d2 == payload and r2 == fork
+            assert got["flags"] == 0x2C00 and got["created"] == 100
+            assert got["vpos"] == -1 and got["hpos"] == 8 and got["locked"] == 0
+            parts = [blob[i:i + 100] for i in range(0, len(blob), 100)]
+            assert b"".join(parts) == blob
+            assert macbinary_decode(b"".join(parts))[1:] == (payload, fork)
+            wide = [blob[i:i + CHUNK] for i in range(0, len(blob), CHUNK)]
+            assert macbinary_decode(b"".join(wide))[1:] == (payload, fork)
+    bad = bytearray(golden)
+    bad[124] ^= 0xFF
+    try:
+        macbinary_decode(bytes(bad))
+        raise AssertionError("bad crc")
+    except ProtoError:
+        pass
+    commented = bytearray(golden)
+    commented[99] = 1
+    crc = binascii.crc_hqx(bytes(commented[:124]), 0) & 0xFFFF
+    commented[124] = (crc >> 8) & 0xFF
+    commented[125] = crc & 0xFF
+    try:
+        macbinary_decode(bytes(commented))
+        raise AssertionError("comment")
+    except ProtoError:
+        pass
+
+    framed, _png = prepare_command(b"upload_file HD:X", b"abc")
+    assert framed == b"upload_file HD:X\rLEN 3\rabc.\r"
+    head = framed.split(b"LEN 3\r", 1)[0]
+    for line in head.split(b"\r"):
+        if line:
+            assert line.split(b" ")[0].upper() != b"LEN"
+    try:
+        prepare_command(b"upload_file HD:X LEN=9", b"abc")
+        raise AssertionError("len key")
+    except ProtoError:
+        pass
+
+    grouped = group_argv([
+        "download_file", "HD:Folder:My File", "@/tmp/out.bin", "status"])
+    assert grouped == [
+        'download_file "HD:Folder:My File" @/tmp/out.bin', "status"]
+    plan = plan_transfer(grouped[0])
+    assert plan["op"] == "download" and plan["local"] == "/tmp/out.bin"
+    assert plan["mac"] == b"HD:Folder:My File"
+    wire = assemble_command(
+        plan["cmd"], [plan["mac"]],
+        [(b"OFFSET", b"0"), (b"LENGTH", b"4096")] + plan["extra"])
+    assert b"/tmp/out.bin" not in wire and b"@" not in wire
+    assert b'"HD:Folder:My File"' in wire
+    assert b"OFFSET 0\r" in wire and b"LENGTH 4096\r" in wire
+    assert b"LEN " not in wire
+    try:
+        plan_transfer('download_file "HD:A" @/tmp/x OFFSET=1')
+        raise AssertionError("host offset")
+    except ProtoError:
+        pass
+    try:
+        plan_transfer('upload_file @/tmp/a "HD:B" TOTAL=10')
+        raise AssertionError("host total")
+    except ProtoError:
+        pass
+    try:
+        plan_transfer("upload_file @/tmp/a HD:B LENGTH=4")
+        raise AssertionError("host length")
+    except ProtoError:
+        pass
+    plan = plan_transfer(
+        'upload_file "@/tmp/my file.bin" "HD:Notes" '
+        "TYPE=TEXT CREATOR=ttxt OVERWRITE=1 FLAGS=32769")
+    assert plan["local"] == "/tmp/my file.bin"
+    assert plan["mac"] == b"HD:Notes"
+    assert plan["type"] == b"TEXT" and plan["creator"] == b"ttxt"
+    assert plan["overwrite"] is True and plan["flags"] == 32769
+    sample = macbinary_encode(b"Notes", b"hi", b"", b"TEXT", b"ttxt")
+    up = assemble_command(plan["cmd"], [plan["mac"]], [
+        (b"OFFSET", b"0"),
+        (b"TOTAL", b"%d" % len(sample)),
+        (b"OVERWRITE", b"1"),
+    ], sample)
+    assert b"TYPE" not in up and b"CREATOR" not in up and b"FLAGS" not in up
+    assert b"my file.bin" not in up
+    assert b"OVERWRITE 1\r" in up and b"TOTAL " in up and b"LEN " in up
+    script = b'upload_file @/tmp/caf\xc3\xa9.bin "HD:N\x83tes"'
+    plan = plan_transfer(script)
+    assert plan["local"] == "/tmp/caf\u00e9.bin"
+    assert plan["mac"] == b"HD:N\x83tes"
+    plan = plan_transfer("download_file HD:A @/tmp/caf\u00e9.bin")
+    assert plan["local"] == "/tmp/caf\u00e9.bin"
+    assert plan_transfer(b"download_file HD:A OFFSET=0") is None
+    assert plan_transfer("ls") is None
     print("self-test ok")
     return 0
 
@@ -650,7 +1293,7 @@ def main(argv):
     commands = []
     if args.script:
         commands.extend(load_script(args.script))
-    commands.extend(args.commands)
+    commands.extend(group_argv(args.commands))
     sock = connect_args(args)
     try:
         sock.settimeout(args.timeout)

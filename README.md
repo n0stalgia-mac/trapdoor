@@ -47,7 +47,7 @@ Headers are at most 1 KB, not counting a `LEN` body.
 
 ## Commands
 
-`ping`, `caps`, `about`, `status`, `ls`, `vols`, `launch`, `apps`, `activate_app`, `open_document`, `quit_app`, `send_appleevent`, `front`, `windows`, `front_window`, `front_state`, `menus`, `menu_items`, `menu_select`, `dialog_text`, `controls`, `click_control`, `click`, `move`, `mouse_drag`, `key`, `type`, `type_text`, `get_clipboard`, `set_clipboard`, `screenshot`, `screen_sig`, `wait_for_screen_change`, `wait_for_dialog`, `wait_for_process`, `wait_for_window`, `bye`.
+`ping`, `caps`, `about`, `status`, `ls`, `vols`, `get_file_info`, `download_file`, `upload_file`, `create_folder`, `copy_file`, `delete_file`, `launch`, `apps`, `activate_app`, `open_document`, `quit_app`, `send_appleevent`, `front`, `windows`, `front_window`, `front_state`, `menus`, `menu_items`, `menu_select`, `dialog_text`, `controls`, `click_control`, `click`, `move`, `mouse_drag`, `key`, `type`, `type_text`, `get_clipboard`, `set_clipboard`, `screenshot`, `screen_sig`, `wait_for_screen_change`, `wait_for_dialog`, `wait_for_process`, `wait_for_window`, `bye`.
 
 `launch` uses `LaunchApplication` and needs a file path (`"HD:Text:SimpleText"`). `click x y` takes an optional repeat count. `key` takes a name (`return`, `left`, `a`, `shift`) and optional modifier words after it. `type` and `type_text` take quoted text. `bye` closes this connection. In reverse mode the agent dials again.
 
@@ -217,6 +217,64 @@ wait_for_window "Save As" 5 SCOPE=all
 
 `SCOPE all` (the default) samples every running application. `SCOPE front` samples the front application only. On System 6 both read the one running application. The reply is `OK` with `FOUND`, `TIMEOUT`, and `SCOPE`. It does not send `CHANGED`. When a window is found, also `APP` (the owner, which is not always the front application), `TITLE`, `LEFT`, `TOP`, `RIGHT`, and `BOTTOM`. The first match in the sample is the one reported. When none is found and the last sample skipped a process, `PARTIAL` is `1`. A sample that cannot run is `1008` `no sample`. `SCOPE all` can take a moment, because each look walks every process.
 
+## Files
+
+Paths are the same HFS paths `ls` walks. Quote a path that contains a space. A name is at most 31 characters. These commands send no JSON. A reply key is never named `LEN`. `LEN` is only the marker that a body follows. Counts are `BYTES`, `DATA`, `RSRC`, or `TOTAL`.
+
+`get_file_info <path>` reports one file or folder.
+
+```
+get_file_info "HD:Folder:File"
+get_file_info "HD:"
+```
+
+The reply is `OK` `get_file_info` with `TYPE`, `CREATOR`, `FLAGS`, `DATA`, `RSRC`, `CREATED`, `MODIFIED`, `FOLDER`, and `LOCKED`. `FLAGS` is the Finder flags as an unsigned number from 0 to 65535. `DATA` and `RSRC` are logical fork sizes. `CREATED` and `MODIFIED` are seconds since 1904. `FOLDER` and `LOCKED` are `1` or `0`. `LOCKED` is the file-lock bit. A folder has `DATA` 0, `RSRC` 0, and `FOLDER` 1. A directory has no type or creator, so those two keys are `????` (each zero byte is printed as `?`). A file whose type is four `?` characters, or four zero bytes, looks the same. A missing file is the OSErr from the path walk, often `-43`.
+
+`download_file <path>` sends the file as MacBinary II: a 128-byte header, the data fork, pad to 128 bytes, the resource fork, and pad to 128 bytes. The header name is the catalog leaf. Both forks and the Finder info are in the stream. A folder is `-50` `folder`. Combined forks over 128 MiB are `1006` `too big`.
+
+```
+download_file "HD:Folder:File"
+download_file "HD:Folder:File" OFFSET=0 LENGTH=4096
+```
+
+`OFFSET` defaults to 0. `LENGTH` is the chunk size, at most 4096, and defaults to the rest of the stream or 4096, whichever is smaller. `LENGTH` 0 is `1001` `length`. `OFFSET` past the end is `1001` `offset`. `OFFSET` equal to the total size returns `BYTES` 0 and `EOF` 1, with no body. The reply keys are `TOTAL` (the whole MacBinary length), `OFFSET`, `BYTES` (this chunk), and `EOF`. `LEN` then introduces `BYTES` of payload. Pad bytes in the stream are zero.
+
+`upload_file <path>` writes a MacBinary II body. The file name is the path leaf, not the name in the header. Both forks are written. Type, creator, Finder flags, icon position, and both dates are restored. A date of 0 is written as 0, and any other date is written as that value. The resource fork matches the MacBinary bytes, including offsets `0x10` through `0xFF`. Closing a changed resource fork of at least 128 bytes makes the File Manager copy the catalog record onto offset `0x30`. Those bytes are read back before that close and written again after the file has its final name and Finder info. That repair does not change the dates. The lock is applied after the repair. A locked file cannot be renamed, and it cannot be written. The comment and the put-away field are cleared. A header with a comment, a second header, or a bad CRC is `1001` `macbinary`, and any partial upload is discarded.
+
+```
+upload_file "HD:Folder:File"
+OVERWRITE 1
+OFFSET 0
+TOTAL 256
+LEN 256
+<macbinary bytes>
+.
+```
+
+The body is at most 4096 bytes, the same cap as the parse buffer. An empty body is `1001` `body`. `OVERWRITE` `1` is required to replace a file. Absent or `0` returns `-48` `exists`. Any other value is `1001` `overwrite`. A folder is `-50` `folder` even with `OVERWRITE`. An alias is `1003` `alias` and is not replaced. `copy_file` and `delete_file` still treat an alias as the alias file.
+
+`OFFSET` must be the number of bytes already accepted. `OFFSET` 0 starts over and deletes the previous temporary file. A different path with any other `OFFSET`, while an upload is open, is `1004` `busy`. A wrong offset on the open upload is `1001` `offset` and discards it. Send `TOTAL` on a chunked upload. It is the MacBinary length. If `TOTAL` is omitted, the Mac waits for the canonical length, including both pads. The host client always sends `TOTAL`.
+
+While the upload is open the reply is `OK` `upload_file` with `OFFSET`, `TOTAL` once the header is known, and `EOF` 0. When it finishes, `EOF` is 1 and the reply also has `DATA`, `RSRC`, `TYPE`, `CREATOR`, and `FLAGS`. There is no `BYTES` key. The bytes land in a temporary file (`TDmb` and eight hex digits) in the destination directory, and that file is renamed into place only after both forks match the header. The resource-fork repair is written to the final name, after that rename. Overwrite renames the old file aside (`TDob`...), puts the new file in its place, clears the lock on the backup, and deletes the backup. `delete_file` does not clear a lock. If the new file is in place and the backup cannot be deleted, the reply is still `OK` and `LEFT` is the leftover name. If the rename into place fails and the original is put back, the reply is that rename error. If the original cannot be put back, the reply is `ERR` `rename` and `LEFT` is the backup. `bye`, a dropped connection, and a new connection delete an unfinished temporary file.
+
+`create_folder <path>` makes one directory. The reply is `OK` `create_folder` with `FOLDER` 1. An existing name is `-48` `exists`. A path that is only a volume (`HD:` or `:`) is `1001`. A trailing colon names the same leaf.
+
+```
+create_folder "HD:Folder:New"
+```
+
+`copy_file <from> <to>` copies both forks and the Finder info. The destination resource fork matches the source, including offsets `0x10` through `0xFF`. The same File Manager close copies the destination's catalog record onto offset `0x30`, and those bytes are written back from the source afterwards. The lock is applied after that write. The destination must not exist (`-48` `exists`). A folder source is `-50` `folder`. The copy reads and writes, so it can cross volumes. The reply keys match `get_file_info`. A failure after the destination is created deletes it.
+
+```
+copy_file "HD:Folder:Src" "HD:Folder:Dst"
+```
+
+`delete_file <path>` deletes one file with `PBHDelete`. A folder is `1003` `folder`. It does not recurse, does not clear a lock, and does not use the Trash. A locked file returns the toolbox lock error.
+
+```
+delete_file "HD:Folder:File"
+```
+
 ## Transports
 
 Both modes speak the same protocol. The host sends `HELLO` first.
@@ -263,6 +321,16 @@ python3 host/trapdoor_client.py --connect 192.168.1.20:7177 status vols
 ```
 
 Other flags: `--token`, `--timeout`, `--log replies.txt`, `--script commands.txt`, `--no-bye`. A script file is raw MacRoman. Blank lines and lines starting with `#` are skipped. A trailing `*.png` on `screenshot` is the local output path and is not sent on the wire. `KEY=value` tokens become key lines, for example `screenshot FMT=raw STEP=2 MAXW=320 MONO=1 shot.png` or `wait_for_screen_change TIMEOUT=5 SIG=56c61765`. The client decodes `MONO` and `INDEXED` from the reported `DEPTH` and colour table. `STEP` is not applied a second time.
+
+An `@` path on `download_file` or `upload_file` is a host file. The shell words of one file command are joined, so these are each one command. `status vols` is still two commands. A whole command can also be a single quoted argument.
+
+```
+python3 host/trapdoor_client.py --listen 7177 download_file "HD:Folder:File" @/tmp/out.bin
+python3 host/trapdoor_client.py --connect 192.168.1.20:7177 upload_file @/tmp/in.bin "HD:Folder:File" OVERWRITE=1
+python3 host/trapdoor_client.py --connect 192.168.1.20:7177 upload_file @notes.txt "HD:Notes" TYPE=TEXT CREATOR=ttxt OVERWRITE=1
+```
+
+The client fetches and sends MacBinary II in 4096-byte chunks. It sends `OFFSET`, `LENGTH`, `TOTAL`, and `OVERWRITE`. Putting `OFFSET`, `TOTAL`, or `LENGTH` on an `@` transfer is an error, because the client owns the chunks. `TYPE`, `CREATOR`, `FLAGS` (a decimal 0..65535), and `RSRC=@file` are encode hints for a plain file. They are not sent. `TYPE` and `CREATOR` default to `????` and are four bytes. A path that ends in `.bin` and parses as MacBinary II is transferred raw, so a download keeps both forks in that file and an upload keeps the header's type, dates, and lock. Any other download writes the data fork to the path and, when the resource fork is not empty, writes `path.rsrc`. The client holds the assembled stream. The Mac streams one chunk at a time. In a script, the Mac path is MacRoman and the `@` path is UTF-8.
 
 Paths are MacRoman. A Unicode character below 256 that MacRoman cannot encode is sent as that byte, so U+0083 is the byte `0x83`. On the System 7.5.5 test disk, the SimpleText folder name ends in byte `0x7F`, not `0x83`:
 
@@ -315,8 +383,9 @@ An earlier 68k build was exercised on Snow's Mac IIx (640x480, 1-bit, 8 MB): HEL
 - The `jGNEFilter` block is left in the system heap on quit (a few hundred bytes until restart).
 - If a future PowerPC system calls `jGNEFilter` with native code, this 68000 filter will not run. System 7.5 does not do that.
 - M2, the INIT form, is not built.
+- File transfer keeps one 4096-byte chunk on the Mac. Combined forks over 128 MiB are refused. `upload_file` replaces a file only with `OVERWRITE` `1`, and refuses an alias. `delete_file` does not clear a lock, does not delete a folder, and does not use the Trash. A MacBinary comment is rejected. The host client holds the assembled stream. These commands have not been run on Snow or on a real Mac.
 - Listen mode has not been verified on a real network.
 
 ## Credits
 
-Trapdoor uses [Retro68](https://github.com/autc04/Retro68) and nilLib's TD1, PackBits, MacTCP, and screen-sample modules. The front-window sample, the menu and dialog sample, the Cursor Device clicks and drag, the TEXT scrap, and the screenshot step, mono cut, and screen signature are adapted from Sprout. See `THIRD-PARTY`. MacTCP structure layouts follow Apple's public interfaces.
+Trapdoor uses [Retro68](https://github.com/autc04/Retro68) and nilLib's TD1, PackBits, MacTCP, and screen-sample modules. The front-window sample, the menu and dialog sample, the Cursor Device clicks and drag, the TEXT scrap, the screenshot step, mono cut, and screen signature, and the MacBinary II header and fork copy are adapted from Sprout. See `THIRD-PARTY`. MacTCP structure layouts follow Apple's public interfaces.

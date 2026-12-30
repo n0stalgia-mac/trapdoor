@@ -1,6 +1,7 @@
 /* Host tests: quoting, TD1 round trip, session, packbits, key codes. */
 #include "td_keys.h"
 #include "td_session.h"
+#include "nillib/nl_mbin.h"
 #include "nillib/nl_samp.h"
 #include "nillib/packbits.h"
 #include "nillib/td1.h"
@@ -331,6 +332,112 @@ static void test_keys(void)
     }
 }
 
+/* Same header host/trapdoor_client.py encodes for name Hello, data "A",
+   empty resource, TEXT/ttxt, flags 0x8001, vpos -2, hpos 3, fldr 4,
+   locked, created 0x01020304, modified 0x05060708. */
+static const uint8_t k_golden_mbin[128] = {
+    0x00, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x54, 0x45, 0x58, 0x54, 0x74, 0x74, 0x78, 0x74, 0x80, 0x00, 0xff, 0xfe, 0x00, 0x03, 0x00,
+    0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05,
+    0x06, 0x07, 0x08, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x81, 0x81, 0x07, 0x0c, 0x00, 0x00
+};
+
+static void test_mbin(void)
+{
+    NlMbinInfo info;
+    NlMbinInfo out;
+    NlMbinLayout lay;
+    uint8_t hdr[128];
+    uint8_t stream[1024];
+    static const uint32_t data_ns[4] = {0, 1, 128, 129};
+    static const uint32_t rsrc_ns[3] = {0, 1, 200};
+    int di;
+    int ri;
+    uint32_t total;
+    memset(&info, 0, sizeof info);
+    memcpy(info.name, "Hello", 5);
+    info.name_len = 5;
+    memcpy(info.type, "TEXT", 4);
+    memcpy(info.creator, "ttxt", 4);
+    info.flags = 0x8001;
+    info.vpos = -2;
+    info.hpos = 3;
+    info.fldr = 4;
+    info.locked = 1;
+    info.data_len = 1;
+    info.rsrc_len = 0;
+    info.created = 0x01020304UL;
+    info.modified = 0x05060708UL;
+    check(nl_mbin_header(hdr, &info) == 0, "golden header");
+    check(memcmp(hdr, k_golden_mbin, 128) == 0, "golden bytes");
+    total = nl_mbin_total(1, 0);
+    check(total == 256, "golden total");
+    check(nl_mbin_parse(k_golden_mbin, total, &out) == 0, "golden parse");
+    check(out.name_len == 5 && memcmp(out.name, "Hello", 5) == 0, "golden name");
+    check(memcmp(out.type, "TEXT", 4) == 0 && memcmp(out.creator, "ttxt", 4) == 0, "golden type");
+    check(out.flags == 0x8001 && out.vpos == -2 && out.hpos == 3, "golden finder");
+    check(out.fldr == 4 && out.locked == 1, "golden lock");
+    check(out.data_len == 1 && out.rsrc_len == 0, "golden forks");
+    check(out.created == 0x01020304UL && out.modified == 0x05060708UL, "golden dates");
+    check(nl_mbin_parse(k_golden_mbin, 129, &out) == 0, "short pad ok");
+    check(nl_mbin_parse(k_golden_mbin, 128, &out) != 0, "short of data");
+    check(nl_mbin_parse(k_golden_mbin, 257, &out) != 0, "past pad");
+    hdr[124] ^= 0xff;
+    check(nl_mbin_parse(hdr, total, &out) != 0, "bad crc");
+    memcpy(hdr, k_golden_mbin, 128);
+    hdr[99] = 1;
+    check(nl_mbin_parse(hdr, total, &out) != 0, "comment");
+    check(nl_mbin_pad(0) == 0 && nl_mbin_pad(1) == 127, "pad");
+    check(nl_mbin_pad(128) == 0 && nl_mbin_pad(129) == 127, "pad 128");
+    check(nl_mbin_total(0, 0) == 128, "empty stream");
+    check(nl_mbin_total((uint32_t)NL_MBIN_MAX, 1) == 0, "over max");
+    check(nl_mbin_total((uint32_t)NL_MBIN_MAX + 1U, 0) == 0, "one over");
+    info.name_len = 0;
+    check(nl_mbin_header(hdr, &info) != 0, "empty name");
+    for (di = 0; di < 4; di++) {
+        for (ri = 0; ri < 3; ri++) {
+            uint32_t dlen = data_ns[di];
+            uint32_t rlen = rsrc_ns[ri];
+            uint32_t i;
+            memset(&info, 0, sizeof info);
+            memcpy(info.name, "Round", 5);
+            info.name_len = 5;
+            memcpy(info.type, "TEXT", 4);
+            memcpy(info.creator, "ttxt", 4);
+            info.flags = 0x2C00;
+            info.vpos = -1;
+            info.hpos = 8;
+            info.fldr = 9;
+            info.data_len = dlen;
+            info.rsrc_len = rlen;
+            info.created = 100;
+            info.modified = 200;
+            check(nl_mbin_header(stream, &info) == 0, "matrix header");
+            nl_mbin_layout(dlen, rlen, &lay);
+            if (lay.total > (uint32_t)sizeof stream) {
+                check(0, "matrix fits");
+                continue;
+            }
+            memset(stream + 128, 0, (size_t)(lay.total - 128U));
+            for (i = 0; i < dlen; i++)
+                stream[lay.data_at + i] = (uint8_t)((i * 3U + 1U) & 0xFFU);
+            for (i = 0; i < rlen; i++)
+                stream[lay.rsrc_at + i] = (uint8_t)((i * 5U + 7U) & 0xFFU);
+            check(nl_mbin_parse(stream, lay.total, &out) == 0, "matrix parse");
+            check(out.flags == 0x2C00 && out.data_len == dlen && out.rsrc_len == rlen,
+                  "matrix fields");
+            check(out.vpos == -1 && out.hpos == 8 && out.fldr == 9, "matrix finder");
+            check(out.created == 100 && out.modified == 200 && out.locked == 0, "matrix dates");
+            check(nl_mbin_parse(stream, lay.total - 1U, &out) != 0 ||
+                  nl_mbin_pad(rlen == 0 ? dlen : rlen) != 0, "matrix short only in pad");
+        }
+    }
+}
+
 int main(void)
 {
     test_quote();
@@ -339,6 +446,7 @@ int main(void)
     test_pack();
     test_keys();
     test_samp();
+    test_mbin();
     if (g_fail) {
         fprintf(stderr, "%d failed\n", g_fail);
         return 1;

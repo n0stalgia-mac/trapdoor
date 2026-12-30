@@ -10,6 +10,7 @@ add_application(Trapdoor
     src/td_cmds.c
     src/td_input.c
     src/td_shot.c
+    src/td_files.c
     src/Trapdoor.r
     ${NILLIB}/src/td1/td1.c
     ${NILLIB}/src/packbits/packbits.c
@@ -21,6 +22,8 @@ add_application(Trapdoor
     ${NILLIB}/src/mac/nl_scrap.c
     ${NILLIB}/src/mac/nl_ui.c
     ${NILLIB}/src/mac/nl_ae.c
+    ${NILLIB}/src/mac/nl_hfs.c
+    ${NILLIB}/src/mbin/nl_mbin.c
     TYPE "APPL"
     CREATOR "TrDr"
 )

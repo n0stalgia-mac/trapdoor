@@ -25,6 +25,7 @@
 
 static TdApp g_app;
 static TdSession g_sess;
+/* 4096 is also the upload chunk cap in td_files.c. A larger body is 1006. */
 static uint8_t g_parse[4096];
 static uint8_t g_in[2048];
 static int g_in_len;
@@ -297,6 +298,7 @@ static void service(void)
     st = nl_mtcp_srv_state(g_app.srv);
     if (st != NL_SRV_OPEN) {
         if (g_was_open) {
+            td_files_reset();
             td_session_reset(&g_sess);
             g_in_len = 0;
             g_was_open = 0;
@@ -304,6 +306,7 @@ static void service(void)
         return;
     }
     if (!g_was_open) {
+        td_files_reset();
         td_session_reset(&g_sess);
         g_in_len = 0;
         g_was_open = 1;
@@ -319,6 +322,7 @@ static void service(void)
     }
     if (!td_session_sending(&g_sess) && g_sess.close_after) {
         nl_mtcp_srv_close_conn(g_app.srv);
+        td_files_reset();
         td_session_reset(&g_sess);
         g_in_len = 0;
         g_was_open = 0;

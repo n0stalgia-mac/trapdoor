@@ -279,6 +279,73 @@ static int resolve(const char *path, short *vref, long *dir, int *is_dir, Str63 
     return 0;
 }
 
+int td_resolve(const char *path, short *vref, long *dir, int *is_dir, unsigned char file_name[64])
+{
+    return resolve(path, vref, dir, is_dir, file_name);
+}
+
+/* Parent of the last component, which may be absent. A volume by itself
+   has no leaf. *dir stays the parent when the leaf is a directory. */
+int td_resolve_leaf(const char *path, short *vref, long *dir,
+                    unsigned char leaf[64], int *exists, int *is_dir)
+{
+    Comp comp[kCompMax];
+    int n = 0;
+    int abs = 0;
+    int want_dir = 0;
+    int i;
+    int i0;
+    int last;
+    int err;
+    if (!vref || !dir || !leaf || !exists || !is_dir) return TD1_ERR_SYNTAX;
+    *exists = 0;
+    *is_dir = 0;
+    leaf[0] = 0;
+    if (split_path(path, comp, kCompMax, &n, &abs, &want_dir) != 0) return TD1_ERR_SYNTAX;
+    last = -1;
+    for (i = 0; i < n; i++) {
+        if (comp[i].len) last = i;
+    }
+    if (abs) {
+        if (n < 1) return TD1_ERR_SYNTAX;
+        err = find_vol(&comp[0], vref);
+        if (err) return err;
+        *dir = kRoot;
+        i0 = 1;
+    } else {
+        err = cur_dir(vref, dir);
+        if (err) return err;
+        i0 = 0;
+    }
+    if (last < i0) return TD1_ERR_SYNTAX;
+    for (i = i0; i < last; i++) {
+        long neu = *dir;
+        int item_dir = 1;
+        if (comp[i].len == 0) {
+            err = parent_dir(*vref, dir);
+            if (err) return err;
+            continue;
+        }
+        err = lookup_name(*vref, *dir, &comp[i], &item_dir, &neu);
+        if (err) return err;
+        if (!item_dir) return fnfErr;
+        *dir = neu;
+    }
+    leaf[0] = comp[last].len;
+    memcpy(leaf + 1, comp[last].b, comp[last].len);
+    {
+        long neu = *dir;
+        int item_dir = 0;
+        err = lookup_name(*vref, *dir, &comp[last], &item_dir, &neu);
+        if (err == fnfErr) return 0;
+        if (err) return err;
+        *exists = 1;
+        *is_dir = item_dir;
+    }
+    (void)want_dir;
+    return 0;
+}
+
 static void reply_os(TdReply *rep, int err, const char *text)
 {
     if (err == 0) td_reply_ok(rep, text);
@@ -2670,7 +2737,12 @@ int td_dispatch(void *ctx, const Td1View *req, TdReply *rep)
     else if (td_eq(req->cmd, "send_appleevent")) cmd_send_appleevent(req, rep);
     else if (td_eq(req->cmd, "wait_for_process")) cmd_wait_process(req, rep);
     else if (td_eq(req->cmd, "wait_for_window")) cmd_wait_window(req, rep);
-    else if (td_eq(req->cmd, "bye")) td_reply_ok(rep, "bye");
-    else td_reply_err(rep, TD1_ERR_UNKNOWN, "unknown");
+    else if (td_cmd_files(req, rep)) {
+        /* get_file_info, download_file, upload_file, create_folder,
+           copy_file, and delete_file fill the reply themselves. */
+    } else if (td_eq(req->cmd, "bye")) {
+        td_files_reset();
+        td_reply_ok(rep, "bye");
+    } else td_reply_err(rep, TD1_ERR_UNKNOWN, "unknown");
     return 0;
 }

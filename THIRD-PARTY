@@ -36,6 +36,23 @@ sampled pixels with no second frame.
     include/nillib/nl_samp.h
     src/samp/nl_samp.c
 
+From native/kit/binary.c: the MacBinary II CRC and the 128-byte header.
+From native/kit/transfer.c: one slice of that stream (header, data fork,
+pad, resource fork). From guest/files.c: open one fork, move a bounded
+run of bytes, close it. From native/secure/file_tools.c: copy both forks,
+then apply Finder info with PBSetCatInfo and clear the comment and the
+put-away field. The HFS calls are parameter blocks, so System 6 can run
+them. Finder flags are stored in full. The stream is MacBinary II,
+and the commands are TD1 lines.
+
+    include/nillib/nl_mbin.h
+    include/nillib/nl_hfs.h
+    src/mbin/nl_mbin.c
+    src/mac/nl_hfs.c
+
+Trapdoor `src/td_files.c` is the TD1 command layer on top of those calls.
+It carries the same copyright notice.
+
 Each of those files carries the same copyright notice. The license follows.
 
 MIT License
