@@ -7,6 +7,7 @@
 #include "td_shot.h"
 #include "nillib/nl_ae.h"
 #include "nillib/nl_crsr.h"
+#include "nillib/nl_info.h"
 #include "nillib/nl_osa.h"
 #include "nillib/nl_front.h"
 #include "nillib/nl_scrap.h"
@@ -2750,6 +2751,208 @@ static void cmd_wait_window(const Td1View *req, TdReply *rep)
     }
 }
 
+static void key_u(TdReply *rep, const char *key, unsigned long v)
+{
+    char b[16];
+    char tmp[16];
+    int t = 0;
+    int n = 0;
+    if (v == 0) tmp[t++] = '0';
+    while (v && t < (int)sizeof tmp) {
+        tmp[t++] = (char)('0' + (v % 10UL));
+        v /= 10UL;
+    }
+    while (t > 0 && n + 1 < (int)sizeof b) b[n++] = tmp[--t];
+    b[n] = 0;
+    td_reply_key(rep, key, b);
+}
+
+static int bare_cmd(const Td1View *req)
+{
+    if (!req || req->nargs != 0 || req->nkeys != 0 || req->body_len != 0) return 0;
+    if (req->body) return 0;
+    return 1;
+}
+
+static void info_fail(TdReply *rep, int err, const char *what)
+{
+    if (err == NL_INFO_NO_FOLDERS)
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "no folders");
+    else if (err == NL_INFO_NOT_FOUND)
+        td_reply_err(rep, TD1_ERR_UNAVAIL, "not found");
+    else if (err == NL_INFO_AMBIGUOUS)
+        td_reply_err(rep, TD1_ERR_SYNTAX, "ambiguous");
+    else if (err == NL_INFO_TOO_BIG)
+        td_reply_err(rep, TD1_ERR_TOOBIG, "too big");
+    else
+        reply_os(rep, err, what);
+}
+
+static void reply_body(TdReply *rep, int lines)
+{
+    if (lines <= 0) return;
+    rep->body = g_body;
+    rep->body_len = (int)strlen((char *)g_body);
+}
+
+static void cmd_get_system_info(TdReply *rep)
+{
+    int lines = 0;
+    int trunc = 0;
+    nl_info_system((char *)g_body, kListCap, &lines, &trunc);
+    td_reply_ok(rep, "get_system_info");
+    key_i(rep, "COUNT", lines);
+    if (trunc) key_i(rep, "TRUNC", 1);
+    reply_body(rep, lines);
+}
+
+static void cmd_get_network_info(TdReply *rep)
+{
+    int lines = 0;
+    int trunc = 0;
+    nl_info_network((char *)g_body, kListCap, &lines, &trunc);
+    td_reply_ok(rep, "get_network_info");
+    key_i(rep, "COUNT", lines);
+    if (trunc) key_i(rep, "TRUNC", 1);
+    reply_body(rep, lines);
+}
+
+static void cmd_list_folder(TdReply *rep, int kind, const char *cmd)
+{
+    int lines = 0;
+    int trunc = 0;
+    int err = nl_info_folder(kind, (char *)g_body, kListCap, &lines, &trunc);
+    if (err) {
+        info_fail(rep, err, cmd);
+        return;
+    }
+    td_reply_ok(rep, cmd);
+    key_i(rep, "COUNT", lines);
+    key_i(rep, "TRUNC", trunc ? 1 : 0);
+    reply_body(rep, lines);
+}
+
+static void cmd_list_fonts(TdReply *rep)
+{
+    int lines = 0;
+    int trunc = 0;
+    int err = nl_info_fonts((char *)g_body, kListCap, &lines, &trunc);
+    if (err) {
+        info_fail(rep, err, "list_fonts");
+        return;
+    }
+    td_reply_ok(rep, "list_fonts");
+    key_i(rep, "COUNT", lines);
+    key_i(rep, "TRUNC", trunc ? 1 : 0);
+    reply_body(rep, lines);
+}
+
+/* Sprout's snapshot. `status` stays the connection report. Keys are
+   skipped when the fact was not read, so the set stays within 16. */
+static void cmd_get_status(TdReply *rep)
+{
+    NlInfoStatus st;
+    nl_info_status(&st);
+    td_reply_ok(rep, "get_status");
+    if (st.have_sys) td_reply_key(rep, "SYS", st.sys);
+    if (st.have_machine && !st.environs) key_i(rep, "MACHINE", (int)st.machine);
+    if (st.cpu[0]) td_reply_key(rep, "CPU", st.cpu);
+    if (st.arch[0]) td_reply_key(rep, "ARCH", st.arch);
+    if (st.front[0]) td_reply_key(rep, "FRONT", st.front);
+    if (st.have_ram) key_u(rep, "RAM", st.ram);
+    if (st.have_logical) key_u(rep, "LOGICAL", st.logical);
+    if (st.have_free) key_u(rep, "FREE", st.free_mem);
+    if (st.have_temp) key_u(rep, "TEMP", st.temp_mem);
+    key_u(rep, "UPTIME", st.uptime);
+    if (st.have_screen) {
+        key_i(rep, "W", st.w);
+        key_i(rep, "H", st.h);
+        key_i(rep, "DEPTH", st.depth);
+    }
+    key_i(rep, "MX", st.mouse_h);
+    key_i(rep, "MY", st.mouse_v);
+    if (st.have_addr) td_reply_key(rep, "ADDR", st.addr32 ? "32" : "24");
+}
+
+static int path_fits_key(const char *path, int n)
+{
+    int i;
+    if (!path || n < 0 || n >= TD1_VAL_LEN) return 0;
+    for (i = 0; i < n; i++) {
+        if (path[i] == '\r' || path[i] == '\n') return 0;
+    }
+    return 1;
+}
+
+static void reply_app(TdReply *rep, const NlInfoApp *app)
+{
+    td_reply_ok(rep, "get_application_info");
+    if (app->have_path) {
+        if (path_fits_key((char *)g_body, app->path_len))
+            td_reply_key(rep, "PATH", (char *)g_body);
+        else {
+            key_i(rep, "BYTES", app->path_len);
+            rep->body = g_body;
+            rep->body_len = app->path_len;
+        }
+    }
+    if (app->have_file) {
+        td_reply_key(rep, "TYPE", app->type);
+        td_reply_key(rep, "CREATOR", app->creator);
+    }
+    if (app->have_version) td_reply_key(rep, "VERSION", app->version);
+    key_i(rep, "RUNNING", app->running ? 1 : 0);
+}
+
+static void cmd_get_application_info(const Td1View *req, TdReply *rep)
+{
+    char name[TD1_ARG_LEN];
+    NlInfoApp app;
+    int rc;
+    int err;
+    if (!req || req->nkeys != 0 || req->body_len != 0 || req->body) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "get_application_info");
+        return;
+    }
+    rc = join_range(req, 0, req->nargs, name, (int)sizeof name);
+    if (rc == -2) {
+        td_reply_err(rep, TD1_ERR_TOOBIG, "get_application_info");
+        return;
+    }
+    if (rc != 0) {
+        td_reply_err(rep, TD1_ERR_SYNTAX, "get_application_info");
+        return;
+    }
+    if (strchr(name, ':')) {
+        short vref = 0;
+        long dir = kRoot;
+        int is_dir = 0;
+        Str63 file;
+        err = resolve(name, &vref, &dir, &is_dir, file);
+        if (err) {
+            reply_os(rep, err, "get_application_info");
+            return;
+        }
+        if (is_dir || file[0] == 0) {
+            td_reply_err(rep, paramErr, "folder");
+            return;
+        }
+        err = nl_info_app_file(vref, dir, file, (char *)g_body, kListCap, &app);
+    } else {
+        err = nl_info_app_name(name, (char *)g_body, kListCap, &app);
+    }
+    if (err) {
+        if (err == paramErr) td_reply_err(rep, paramErr, "folder");
+        else info_fail(rep, err, "get_application_info");
+        return;
+    }
+    if (app.path_big) {
+        td_reply_err(rep, TD1_ERR_TOOBIG, "too big");
+        return;
+    }
+    reply_app(rep, &app);
+}
+
 void td_hello_fill(void *ctx, TdReply *rep)
 {
     TdApp *app = (TdApp *)ctx;
@@ -2774,6 +2977,25 @@ int td_dispatch(void *ctx, const Td1View *req, TdReply *rep)
     if (td_eq(req->cmd, "ping")) td_reply_ok(rep, "pong");
     else if (td_eq(req->cmd, "caps") || td_eq(req->cmd, "about")) cmd_about(ctx, rep);
     else if (td_eq(req->cmd, "status")) cmd_status(rep);
+    else if (td_eq(req->cmd, "get_status")) {
+        if (!bare_cmd(req)) td_reply_err(rep, TD1_ERR_SYNTAX, "get_status");
+        else cmd_get_status(rep);
+    } else if (td_eq(req->cmd, "get_system_info")) {
+        if (!bare_cmd(req)) td_reply_err(rep, TD1_ERR_SYNTAX, "get_system_info");
+        else cmd_get_system_info(rep);
+    } else if (td_eq(req->cmd, "get_network_info")) {
+        if (!bare_cmd(req)) td_reply_err(rep, TD1_ERR_SYNTAX, "get_network_info");
+        else cmd_get_network_info(rep);
+    } else if (td_eq(req->cmd, "list_extensions")) {
+        if (!bare_cmd(req)) td_reply_err(rep, TD1_ERR_SYNTAX, "list_extensions");
+        else cmd_list_folder(rep, NL_INFO_EXTENSIONS, "list_extensions");
+    } else if (td_eq(req->cmd, "list_control_panels")) {
+        if (!bare_cmd(req)) td_reply_err(rep, TD1_ERR_SYNTAX, "list_control_panels");
+        else cmd_list_folder(rep, NL_INFO_PANELS, "list_control_panels");
+    } else if (td_eq(req->cmd, "list_fonts")) {
+        if (!bare_cmd(req)) td_reply_err(rep, TD1_ERR_SYNTAX, "list_fonts");
+        else cmd_list_fonts(rep);
+    } else if (td_eq(req->cmd, "get_application_info")) cmd_get_application_info(req, rep);
     else if (td_eq(req->cmd, "ls")) {
         if (req->nargs != 1) td_reply_err(rep, TD1_ERR_SYNTAX, "ls");
         else cmd_ls(req->args[0], rep);

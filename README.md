@@ -47,7 +47,7 @@ Headers are at most 1 KB, not counting a `LEN` body.
 
 ## Commands
 
-`ping`, `caps`, `about`, `status`, `ls`, `vols`, `get_file_info`, `download_file`, `upload_file`, `create_folder`, `copy_file`, `delete_file`, `launch`, `apps`, `activate_app`, `open_document`, `quit_app`, `send_appleevent`, `execute_applescript`, `front`, `windows`, `front_window`, `front_state`, `menus`, `menu_items`, `menu_select`, `dialog_text`, `controls`, `click_control`, `click`, `move`, `mouse_drag`, `key`, `type`, `type_text`, `get_clipboard`, `set_clipboard`, `screenshot`, `screen_sig`, `wait_for_screen_change`, `wait_for_dialog`, `wait_for_process`, `wait_for_window`, `bye`.
+`ping`, `caps`, `about`, `status`, `get_status`, `get_system_info`, `get_network_info`, `list_extensions`, `list_control_panels`, `list_fonts`, `get_application_info`, `ls`, `vols`, `get_file_info`, `download_file`, `upload_file`, `create_folder`, `copy_file`, `delete_file`, `launch`, `apps`, `activate_app`, `open_document`, `quit_app`, `send_appleevent`, `execute_applescript`, `front`, `windows`, `front_window`, `front_state`, `menus`, `menu_items`, `menu_select`, `dialog_text`, `controls`, `click_control`, `click`, `move`, `mouse_drag`, `key`, `type`, `type_text`, `get_clipboard`, `set_clipboard`, `screenshot`, `screen_sig`, `wait_for_screen_change`, `wait_for_dialog`, `wait_for_process`, `wait_for_window`, `bye`.
 
 `launch` uses `LaunchApplication` and needs a file path (`"HD:Text:SimpleText"`). `click x y` takes an optional repeat count. `key` takes a name (`return`, `left`, `a`, `shift`) and optional modifier words after it. `type` and `type_text` take quoted text. `bye` closes this connection. In reverse mode the agent dials again.
 
@@ -261,6 +261,33 @@ wait_for_window "Save As" 5 SCOPE=all
 
 `SCOPE all` (the default) samples every running application. `SCOPE front` samples the front application only. On System 6 both read the one running application. The reply is `OK` with `FOUND`, `TIMEOUT`, and `SCOPE`. It does not send `CHANGED`. When a window is found, also `APP` (the owner, which is not always the front application), `TITLE`, `LEFT`, `TOP`, `RIGHT`, and `BOTTOM`. The first match in the sample is the one reported. When none is found and the last sample skipped a process, `PARTIAL` is `1`. A sample that cannot run is `1008` `no sample`. `SCOPE all` can take a moment, because each look walks every process.
 
+`status` is the connection report (MacTCP, mode, peer, local address, last command). `get_status` is the machine snapshot: system version, machine type, CPU, architecture, front application, physical RAM, logical memory, free heap, temporary memory, uptime, screen size and depth, pointer, and 24-bit or 32-bit addressing. A fact that could not be read is left out, so the reply stays within 16 keys. There is no body. `about` and `caps` still report free heap as `RAM`. `get_status` and `get_system_info` report physical RAM as `RAM` and free heap as `FREE`.
+
+`get_system_info` and `get_network_info` take no arguments and no keys. The facts are the body, one `KEY` tab `VALUE` line each. `COUNT` is the number of lines. `TRUNC` is sent only when the buffer stopped the list.
+
+`get_system_info` reads Gestalt when that trap exists (System 6.0.4 and later). Before that it uses `SysEnvirons` and low memory, and the body includes `ENVIRONS` `1` so `MACHINE` is the `SysEnvirons` code, not a Gestalt machine id. A missing Gestalt selector is omitted. The reply is still `OK`. Fields when they can be read: `SYS`, `MACHINE`, `MODEL`, `CPU`, `CPU_CODE`, `ARCH`, `RAM`, `LOGICAL`, `FREE`, `TEMP`, `ADDR` (`24` or `32`), `ADDR_CAPABLE`, `W`, `H`, `DEPTH`, `FPU`, `FPU_CODE`, `MMU`, `MMU_CODE`, `ROM`, `VM`, `QD`, `QD_CODE`, `CLOCK`, `UPTIME`. `MODEL` is a name only for the machine ids in the Retro68 headers.
+
+`get_network_info` reads MacTCP with `GetAddr` and does not change settings. While Trapdoor's own `.IPP` stream has an asynchronous call in flight, the address cached at open is used. On PowerPC, when Gestalt says Open Transport is present, the default interface is read through `OpenTransportLib` and `OpenTptInetLib` and those libraries are closed again. The application does not link them. Classic 68K does not call Open Transport. `OT_READ` is `no` there, and the address comes from MacTCP when `.IPP` opens.
+
+```
+get_network_info
+```
+
+Body lines, only those that were read: `MACTCP`, `OT`, `OT_LOADED`, `OT_TCP`, `OT_ATTR` (eight hex digits), `OT_READ`, `IP`, `MASK`, `BCAST`, `GATEWAY`, `DNS`, `MAC`, `MTU`, `SOURCE` (`mactcp` or `ot`), and `OT_IP` when MacTCP and Open Transport disagree. A call that succeeds with address `0.0.0.0` still reports that address.
+
+`list_extensions` and `list_control_panels` list files in the System Folder's Extensions and Control Panels folders. No arguments. Each body line is `name`, tab, file type, tab, creator. `COUNT` is the number of lines sent. `TRUNC` is `0` or `1`. It is `1` when the buffer or a 4096-item cap stopped the walk. Directories are skipped. An empty folder is `COUNT` `0`, `TRUNC` `0`, and no body. Without the Folder Manager the reply is `1008` `no folders`. The disabled Extensions and Control Panels folders are not listed.
+
+`list_fonts` lists font family names, one name per line, from `'FOND'` resources. `COUNT` and `TRUNC` are the same idea. A family name that repeats is listed once.
+
+`get_application_info` takes a path or a running process name. Further words are joined, so `Simple Text` is one name. A string that contains `:` is an HFS path. Anything else is a process name (`CurApName` when there is no Process Manager).
+
+```
+get_application_info "HD:Applications:SimpleText"
+get_application_info Simple Text
+```
+
+No keys and no body on the request. The reply keys are `PATH`, `TYPE`, `CREATOR`, `VERSION`, and `RUNNING` (`1` or `0`). A missing fact is left out. `VERSION` is the short string in the `'vers'` 1 resource, or `major.minor.bug` from the first two bytes when that string is missing. A path longer than 255 bytes, or one with a return in it, is the body instead of `PATH`, and `BYTES` is its length. A folder is `-50` `folder`. An unknown process name is `1008` `not found`. Two processes with that name are `1001` `ambiguous`. A path that does not resolve is that file error.
+
 ## Files
 
 Paths are the same HFS paths `ls` walks. Quote a path that contains a space. A name is at most 31 characters. These commands send no JSON. A reply key is never named `LEN`. `LEN` is only the marker that a body follows. Counts are `BYTES`, `DATA`, `RSRC`, or `TOTAL`.
@@ -432,4 +459,4 @@ An earlier 68k build was exercised on Snow's Mac IIx (640x480, 1-bit, 8 MB): HEL
 
 ## Credits
 
-Trapdoor uses [Retro68](https://github.com/autc04/Retro68) and nilLib's TD1, PackBits, MacTCP, and screen-sample modules. The front-window sample, the menu and dialog sample, the Cursor Device clicks and drag, the TEXT scrap, the screenshot step, mono cut, and screen signature, and the MacBinary II header and fork copy are adapted from Sprout. See `THIRD-PARTY`. MacTCP structure layouts follow Apple's public interfaces.
+Trapdoor uses [Retro68](https://github.com/autc04/Retro68) and nilLib's TD1, PackBits, MacTCP, and screen-sample modules. The front-window sample, the menu and dialog sample, the Cursor Device clicks and drag, the TEXT scrap, the screenshot step, mono cut, and screen signature, the MacBinary II header and fork copy, and the system, network, and inventory reads are adapted from Sprout. See `THIRD-PARTY`. MacTCP structure layouts follow Apple's public interfaces.

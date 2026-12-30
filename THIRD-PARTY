@@ -66,6 +66,20 @@ not enforce Sprout's timeout.
     include/nillib/nl_osa.h
     src/mac/nl_osa.c
 
+From native/classic/inventory.c and native/classic/inventory_mac.c: the
+'vers' 1 short string, the Extensions and Control Panels file list
+(name, type, and creator), and font family names from FOND resources.
+From native/secure/system.c: Gestalt system version, native CPU, clock,
+physical RAM, and logical RAM. From guest/controls.c: the machine
+snapshot (front application, memory, uptime, display, and pointer).
+From native/inet.h: the Open Transport interface record. On PowerPC
+those symbols are resolved at runtime and closed before the call
+returns. Classic 68K does not call Open Transport. MacTCP GetAddr is
+Apple's interface, already used by nilLib, and is not a Sprout copy.
+
+    include/nillib/nl_info.h
+    src/mac/nl_info.c
+
 Each of those files carries the same copyright notice. The license follows.
 
 MIT License
